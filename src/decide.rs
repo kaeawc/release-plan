@@ -21,6 +21,10 @@ pub(crate) enum Event {
         release: bool,
         /// A changed file that decides how releases are built.
         build_change: Option<String>,
+        /// The version where it branched from the base, if there was one.
+        before: Option<Version>,
+        /// Whether the current version already has its tag.
+        tagged: bool,
     },
 }
 
@@ -48,27 +52,52 @@ pub(crate) struct Decision {
     version: Version,
 }
 
+/// What a push to the main branch decides; a pull request asks what its merge would.
+fn push(version: &Version, before: Option<&Version>, tagged: bool) -> anyhow::Result<(Mode, String)> {
+    Ok(match before {
+        Some(before) if before == version => (Mode::Skip, format!("the version is still {version}")),
+        _ if tagged => (Mode::Skip, format!("v{version} already exists")),
+        Some(before) => {
+            ensure!(before < version, "the version went down, {before} to {version}");
+            (Mode::Release, format!("the version went from {before} to {version}"))
+        }
+        None => (Mode::Release, format!("{version} is the first version")),
+    })
+}
+
 pub(crate) fn decide(version: &Version, event: &Event, changelog: Option<&Changelog>) -> anyhow::Result<Decision> {
+    // Whether a release, now or once merged, needs its changelog entry.
+    let mut releases = false;
     let (mode, why) = match event {
         Event::Tag { name } => {
             let tag = name.strip_prefix('v').and_then(|v| Version::parse(v).ok()).with_context(|| format!("tag `{name}` isn't vX.Y.Z"))?;
             ensure!(tag == *version, "tag {name} doesn't match the version, {version}");
+            releases = true;
             (Mode::Release, format!("tag {name} was pushed"))
         }
-        Event::Push { before: Some(before), .. } if before == version => (Mode::Skip, format!("the version is still {version}")),
-        Event::Push { tagged: true, .. } => (Mode::Skip, format!("v{version} already exists")),
-        Event::Push { before: Some(before), .. } => {
-            ensure!(before < version, "the version went down, {before} to {version}");
-            (Mode::Release, format!("the version went from {before} to {version}"))
+        Event::Push { before, tagged } => {
+            let decided = push(version, before.as_ref(), *tagged)?;
+            releases = decided.0 == Mode::Release;
+            decided
         }
-        Event::Push { before: None, .. } => (Mode::Release, format!("{version} is the first version")),
-        Event::PullRequest { release: true, .. } => (Mode::DryRun, "a release pull request".into()),
-        Event::PullRequest { build_change: Some(path), .. } => (Mode::DryRun, format!("{path} changes how releases are built")),
-        Event::PullRequest { .. } => (Mode::Skip, "the pull request doesn't touch the release build".into()),
+        Event::PullRequest { release, build_change, before, tagged } => match push(version, before.as_ref(), *tagged)? {
+            (Mode::Release, why) => {
+                releases = true;
+                (Mode::DryRun, format!("merging this releases: {why}"))
+            }
+            _ if *release => {
+                releases = true;
+                (Mode::DryRun, "a release pull request".into())
+            }
+            _ => match build_change {
+                Some(path) => (Mode::DryRun, format!("{path} changes how releases are built")),
+                None => (Mode::Skip, "the pull request doesn't touch the release build".into()),
+            },
+        },
     };
-    // A release can't be fixed forward, and a release pull request is the last place to say so before main.
+    // A release can't be fixed forward, and a pull request that releases is the last place to say so before main.
     if let Some(c) = changelog
-        && (mode == Mode::Release || matches!(event, Event::PullRequest { release: true, .. }))
+        && releases
     {
         ensure!(c.has_entry, "{} has no entry for {version}", c.name);
     }
@@ -99,6 +128,15 @@ mod tests {
         Version::parse(s).unwrap()
     }
 
+    fn push(before: Option<&str>, tagged: bool) -> Event {
+        Event::Push { before: before.map(v), tagged }
+    }
+
+    /// A pull request whose base had version `before`.
+    fn pr(release: bool, path: Option<&str>, before: Option<&str>, tagged: bool) -> Event {
+        Event::PullRequest { release, build_change: path.map(Into::into), before: before.map(v), tagged }
+    }
+
     fn mode(version: &str, event: Event) -> Option<Mode> {
         decide(&v(version), &event, None).ok().map(|d| d.mode)
     }
@@ -121,7 +159,6 @@ mod tests {
 
     #[test]
     fn a_push_releases_a_higher_version_once() {
-        let push = |before: Option<&str>, tagged| Event::Push { before: before.map(v), tagged };
         assert_eq!(mode("1.1.0", push(Some("1.0.0"), false)), Some(Mode::Release));
         assert_eq!(mode("0.1.0", push(None, false)), Some(Mode::Release));
         assert_eq!(mode("1.0.0", push(Some("1.0.0"), false)), Some(Mode::Skip));
@@ -132,16 +169,38 @@ mod tests {
     }
 
     #[test]
-    fn a_pull_request_never_releases() {
-        let pr = |release, path: Option<&str>| Event::PullRequest { release, build_change: path.map(Into::into) };
-        assert_eq!(mode("1.0.0", pr(true, None)), Some(Mode::DryRun));
-        assert_eq!(mode("1.0.0", pr(false, Some("Dockerfile"))), Some(Mode::DryRun));
-        assert_eq!(mode("1.0.0", pr(false, None)), Some(Mode::Skip));
+    fn a_pull_request_rehearses_what_its_merge_would_release() {
+        // Merging releases: a rehearsal, whatever the branch or the build paths.
+        for (release, path) in [(false, None), (true, None), (false, Some("Dockerfile"))] {
+            assert_eq!(mode("1.1.0", pr(release, path, Some("1.0.0"), false)), Some(Mode::DryRun));
+        }
+        assert_eq!(mode("0.1.0", pr(false, None, None, false)), Some(Mode::DryRun), "the first version");
+        let why = decide(&v("1.1.0"), &pr(false, None, Some("1.0.0"), false), None).unwrap().why;
+        assert_eq!(why, "merging this releases: the version went from 1.0.0 to 1.1.0");
+        let why = decide(&v("0.1.0"), &pr(false, None, None, false), None).unwrap().why;
+        assert_eq!(why, "merging this releases: 0.1.0 is the first version");
+        // Merging would fail: so does the pull request, on any branch.
+        assert_eq!(mode("1.0.0", pr(false, None, Some("1.1.0"), false)), None);
+        assert_eq!(mode("1.0.0", pr(true, Some("ci/"), Some("1.1.0"), false)), None);
+    }
+
+    #[test]
+    fn a_pull_request_whose_merge_skips_keeps_the_branch_and_build_path_rules() {
+        // At 1.0.0: unchanged, or tagged whether raised, lowered or the first.
+        for (before, tagged) in [(Some("1.0.0"), false), (Some("0.9.0"), true), (Some("1.1.0"), true), (None, true)] {
+            assert_eq!(mode("1.0.0", pr(true, None, before, tagged)), Some(Mode::DryRun), "{before:?} {tagged}");
+            assert_eq!(mode("1.0.0", pr(false, Some("Dockerfile"), before, tagged)), Some(Mode::DryRun), "{before:?} {tagged}");
+            assert_eq!(mode("1.0.0", pr(false, None, before, tagged)), Some(Mode::Skip), "{before:?} {tagged}");
+        }
+        let why = |event| decide(&v("1.0.0"), &event, None).unwrap().why;
+        assert_eq!(why(pr(true, None, Some("1.0.0"), false)), "a release pull request");
+        assert_eq!(why(pr(false, Some("ci/a"), Some("1.0.0"), false)), "ci/a changes how releases are built");
+        assert_eq!(why(pr(false, None, Some("1.0.0"), false)), "the pull request doesn't touch the release build");
     }
 
     #[test]
     fn a_file_name_cannot_add_an_output_line() {
-        let event = Event::PullRequest { release: false, build_change: Some("ci/a\nmode=release".into()) };
+        let event = pr(false, Some("ci/a\nmode=release"), Some("1.0.0"), false);
         let text = decide(&v("1.0.0"), &event, None).unwrap().to_string();
         assert_eq!(text.lines().filter(|l| l.starts_with("mode=")).collect::<Vec<_>>(), ["mode=dry-run"]);
     }
@@ -149,7 +208,6 @@ mod tests {
     #[test]
     fn a_release_needs_a_changelog_entry() {
         let tag = Event::Tag { name: "v1.1.0".into() };
-        let push = |before: Option<&str>, tagged| Event::Push { before: before.map(v), tagged };
         assert_eq!(with_changelog("1.1.0", &tag, true), Some(Mode::Release));
         assert_eq!(with_changelog("1.1.0", &tag, false), None);
         assert_eq!(with_changelog("1.1.0", &push(Some("1.0.0"), false), true), Some(Mode::Release));
@@ -159,22 +217,29 @@ mod tests {
     }
 
     #[test]
-    fn a_release_pull_request_needs_a_changelog_entry() {
-        let pr = |release, path: Option<&str>| Event::PullRequest { release, build_change: path.map(Into::into) };
-        assert_eq!(with_changelog("1.1.0", &pr(true, None), true), Some(Mode::DryRun));
-        assert_eq!(with_changelog("1.1.0", &pr(true, None), false), None);
-        assert_eq!(with_changelog("1.1.0", &pr(true, Some("ci/")), false), None, "on a release branch whatever it changes");
+    fn a_pull_request_that_releases_needs_a_changelog_entry() {
+        let raised = |release, path| pr(release, path, Some("1.0.0"), false);
+        assert_eq!(with_changelog("1.1.0", &raised(true, None), true), Some(Mode::DryRun));
+        assert_eq!(with_changelog("1.1.0", &raised(true, None), false), None);
+        assert_eq!(with_changelog("1.1.0", &raised(true, Some("ci/")), false), None, "on a release branch whatever it changes");
+        assert_eq!(with_changelog("1.1.0", &raised(false, None), true), Some(Mode::DryRun), "an ordinary branch");
+        assert_eq!(with_changelog("1.1.0", &raised(false, None), false), None, "an ordinary branch");
+        assert_eq!(with_changelog("0.1.0", &pr(false, None, None, false), false), None, "the first version");
+        // On a release branch, whatever the merge would do.
+        assert_eq!(with_changelog("1.0.0", &pr(true, None, Some("1.0.0"), false), false), None);
     }
 
     #[test]
     fn what_decides_skip_or_only_rehearses_a_build_needs_no_entry() {
-        let push = |before: Option<&str>, tagged| Event::Push { before: before.map(v), tagged };
-        let pr = |release, path: Option<&str>| Event::PullRequest { release, build_change: path.map(Into::into) };
         assert_eq!(with_changelog("1.0.0", &push(Some("1.0.0"), false), false), Some(Mode::Skip), "unchanged");
         assert_eq!(with_changelog("1.1.0", &push(Some("1.0.0"), true), false), Some(Mode::Skip), "already tagged");
         assert_eq!(with_changelog("1.0.0", &push(None, true), false), Some(Mode::Skip));
-        assert_eq!(with_changelog("1.0.0", &pr(false, None), false), Some(Mode::Skip));
-        assert_eq!(with_changelog("1.0.0", &pr(false, Some("Dockerfile")), false), Some(Mode::DryRun), "only a --build-path");
+        assert_eq!(with_changelog("1.0.0", &pr(false, None, Some("1.0.0"), false), false), Some(Mode::Skip));
+        assert_eq!(with_changelog("1.1.0", &pr(false, None, Some("1.0.0"), true), false), Some(Mode::Skip), "already tagged");
+        let build = pr(false, Some("Dockerfile"), Some("1.0.0"), false);
+        assert_eq!(with_changelog("1.0.0", &build, false), Some(Mode::DryRun), "only a --build-path");
+        let tagged = pr(false, Some("Dockerfile"), Some("1.0.0"), true);
+        assert_eq!(with_changelog("1.1.0", &tagged, false), Some(Mode::DryRun), "a --build-path, the version's tag exists");
     }
 
     #[test]

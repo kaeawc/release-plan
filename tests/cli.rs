@@ -55,6 +55,9 @@ fn a_shallow_clone_cannot_decide_a_push() {
 #[test]
 fn a_pull_request_rehearses_only_release_changes() {
     let root = repo("pr");
+    // The version stays 1.1.0; only Cargo.toml changes.
+    std::fs::write(root.join("Cargo.toml"), "[package]\nversion = \"1.1.0\"\n# touched\n").expect("write");
+    git(&root, &["commit", "-qam", "touch"]);
     let mode = |branch: &str, path: &str| {
         let (code, out) = release_plan(&root, &["pr", "--branch", branch, "--base", "HEAD^", "--build-path", path]);
         assert_eq!(code, Some(0));
@@ -63,6 +66,66 @@ fn a_pull_request_rehearses_only_release_changes() {
     assert_eq!(mode("release/1.1.0", "ci/"), "mode=dry-run");
     assert_eq!(mode("fix", "Cargo.toml"), "mode=dry-run");
     assert_eq!(mode("fix", "ci/"), "mode=skip");
+}
+
+#[test]
+fn a_pull_request_that_raises_the_version_rehearses_whatever_its_branch() {
+    let root = repo("pr-raised");
+    let want =
+        "mode=dry-run\nwhy=merging this releases: the version went from 1.0.0 to 1.1.0\nversion=1.1.0\ntag=v1.1.0\nprerelease=false\n";
+    assert_eq!(release_plan(&root, &["pr", "--branch", "fix", "--base", "HEAD^"]), (Some(0), want.into()));
+    git(&root, &["tag", "v1.1.0"]);
+    assert!(release_plan(&root, &["pr", "--branch", "fix", "--base", "HEAD^"]).1.starts_with("mode=skip\n"), "already tagged");
+}
+
+#[test]
+fn a_pull_request_that_lowers_the_version_fails_before_the_merge() {
+    let root = repo("pr-lowered");
+    set_version(&root, "0.9.0");
+    assert_eq!(release_plan(&root, &["pr", "--branch", "fix", "--base", "HEAD^"]), (Some(2), String::new()));
+    git(&root, &["tag", "v0.9.0"]);
+    assert!(
+        release_plan(&root, &["pr", "--branch", "fix", "--base", "HEAD^"]).1.starts_with("mode=skip\n"),
+        "a revert to a released version"
+    );
+}
+
+#[test]
+fn a_stale_branch_is_compared_with_where_it_left_main() {
+    let root = repo("pr-stale");
+    std::fs::create_dir(root.join("ci")).expect("mkdir");
+    std::fs::write(root.join("ci/Dockerfile"), "FROM scratch\n").expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "build"]);
+    git(&root, &["branch", "base"]);
+    git(&root, &["checkout", "-q", "-b", "fix", "HEAD~2"]);
+    std::fs::write(root.join("fix.txt"), "fix\n").expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "fix"]);
+    let args = ["pr", "--branch", "fix", "--base", "base", "--build-path", "ci/"];
+    let (code, out) = release_plan(&root, &args);
+    assert_eq!((code, out.lines().next()), (Some(0), Some("mode=skip")), "main's version bump and build file aren't the branch's");
+}
+
+#[test]
+fn a_pull_request_needs_a_base_it_shares_with_its_history() {
+    let root = repo("pr-base");
+    assert_eq!(release_plan(&root, &["pr", "--branch", "fix", "--base", "no-such-commit"]), (Some(2), String::new()));
+    git(&root, &["branch", "base"]);
+    git(&root, &["checkout", "-q", "--orphan", "other"]);
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "unrelated"]);
+    assert_eq!(release_plan(&root, &["pr", "--branch", "fix", "--base", "base"]), (Some(2), String::new()));
+}
+
+#[test]
+fn a_shallow_clone_decides_a_pull_request_only_while_the_version_is_unchanged() {
+    let root = repo("pr-full");
+    let shallow = root.with_file_name("pr-shallow");
+    let _ = std::fs::remove_dir_all(&shallow);
+    git(&root, &["clone", "-q", "--depth=2", &format!("file://{}", root.display()), shallow.to_str().expect("UTF-8")]);
+    let (code, out) = release_plan(&shallow, &["pr", "--branch", "fix", "--base", "HEAD"]);
+    assert_eq!((code, out.lines().next()), (Some(0), Some("mode=skip")));
+    assert_eq!(release_plan(&shallow, &["pr", "--branch", "fix", "--base", "HEAD^"]), (Some(2), String::new()));
 }
 
 #[test]
@@ -91,10 +154,11 @@ fn a_release_needs_the_changelog_to_have_its_entry() {
     assert_eq!(release_plan(&root, &["tag", "v1.1.0", "--changelog", "CHANGELOG.md"]).0, Some(0));
     std::fs::write(&changelog, "## 1.0.0\n- First.\n").expect("write");
     assert_eq!(release_plan(&root, &["tag", "v1.1.0", "--changelog", "CHANGELOG.md"]), (Some(2), String::new()));
-    let pr = |branch: &str| release_plan(&root, &["pr", "--branch", branch, "--base", "HEAD^", "--changelog", "CHANGELOG.md"]);
-    assert_eq!(pr("release/1.1.0"), (Some(2), String::new()));
+    let pr = |branch: &str, base: &str| release_plan(&root, &["pr", "--branch", branch, "--base", base, "--changelog", "CHANGELOG.md"]);
+    assert_eq!(pr("release/1.1.0", "HEAD^"), (Some(2), String::new()));
+    assert_eq!(pr("fix", "HEAD^"), (Some(2), String::new()), "merging it would release");
     assert_eq!(
-        pr("fix"),
+        pr("fix", "HEAD"),
         (Some(0), "mode=skip\nwhy=the pull request doesn't touch the release build\nversion=1.1.0\ntag=v1.1.0\nprerelease=false\n".into())
     );
 }

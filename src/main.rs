@@ -44,12 +44,12 @@ enum Cmd {
         #[command(flatten)]
         changelog: ChangelogArg,
     },
-    /// A pull request: rehearse the release if it is one, or if it changes how releases are built.
+    /// A pull request: rehearse the release if it is one, if merging it would release, or if it changes how releases are built.
     Pr {
         /// The pull request's branch.
         #[arg(long)]
         branch: String,
-        /// The commit it is compared with.
+        /// The commit it would be merged into, compared at their merge base.
         #[arg(long)]
         base: String,
         /// A path that decides how releases are built; a directory ends in `/` (repeatable).
@@ -66,7 +66,7 @@ enum Cmd {
 
 #[derive(clap::Args)]
 struct ChangelogArg {
-    /// Refuse a release, or a release pull request, whose changelog has no entry for the version.
+    /// Refuse a release, or a pull request that would release, whose changelog has no entry for the version.
     #[arg(long = "changelog", value_name = "PATH")]
     path: Option<PathBuf>,
 }
@@ -89,18 +89,26 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Check { manifests } => return check(root, &version, &text, &manifests),
         Cmd::Tag { name, changelog } => (Event::Tag { name }, changelog),
         Cmd::Push { before, changelog } => {
-            // Without every tag, a version that is already out would look new and be released twice.
-            ensure!(
-                git(root, &["rev-parse", "--is-shallow-repository"])?.trim() == "false",
-                "a shallow clone may lack tags: fetch everything first"
-            );
+            ensure_all_tags(root)?;
             (Event::Push { before: version_at(root, &before)?, tagged: tag_exists(root, &version)? }, changelog)
         }
         Cmd::Pr { branch, base, build_paths, release_prefix, changelog } => {
-            let changed = git(root, &["diff", "--name-only", "--no-renames", "-z", "--end-of-options", &base, "HEAD", "--"])?;
+            // Not the base's tip: a branch that fell behind would look as if it undid what the base gained.
+            let fork = git(root, &["merge-base", "--end-of-options", &base, "HEAD"])
+                .with_context(|| format!("no merge base of `{base}` and HEAD"))?;
+            let fork = fork.trim();
+            let before = version_at(root, fork)?;
+            // Tags matter only to a version that merging would change.
+            let tagged = if before.as_ref() == Some(&version) {
+                false
+            } else {
+                ensure_all_tags(root)?;
+                tag_exists(root, &version)?
+            };
+            let changed = git(root, &["diff", "--name-only", "--no-renames", "-z", "--end-of-options", fork, "HEAD", "--"])?;
             let hits = |p: &&str| build_paths.iter().any(|b| if b.ends_with('/') { p.starts_with(b) } else { p == b });
             let build_change = changed.split_terminator('\0').find(hits).map(str::to_owned);
-            (Event::PullRequest { release: branch.starts_with(&release_prefix), build_change }, changelog)
+            (Event::PullRequest { release: branch.starts_with(&release_prefix), build_change, before, tagged }, changelog)
         }
     };
     // Read whatever the event decides, so a file that can't be read is never hidden by a skip.
@@ -138,6 +146,15 @@ fn version_at(root: &Path, before: &str) -> anyhow::Result<Option<Version>> {
     git(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{before}^{{commit}}")])
         .with_context(|| format!("no commit `{before}` here"))?;
     Ok(git(root, &["show", "--end-of-options", &format!("{before}:./Cargo.toml")]).ok().and_then(|t| manifest::version(&t).ok()))
+}
+
+/// Without every tag, a version that is already out would look new and be released twice.
+fn ensure_all_tags(root: &Path) -> anyhow::Result<()> {
+    ensure!(
+        git(root, &["rev-parse", "--is-shallow-repository"])?.trim() == "false",
+        "a shallow clone may lack tags: fetch everything first"
+    );
+    Ok(())
 }
 
 fn tag_exists(root: &Path, version: &Version) -> anyhow::Result<bool> {
