@@ -148,7 +148,12 @@ fn version_at(root: &Path, before: &str) -> anyhow::Result<Option<Version>> {
     git(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{before}^{{commit}}")])
         .ok()
         .with_context(|| format!("no commit `{before}` here"))?;
-    Ok(git(root, &["show", "--end-of-options", &format!("{before}:./Cargo.toml")]).ok().and_then(|t| manifest::version(&t).ok()))
+    // A manifest that is there but can't be read isn't a missing one: its version could be today's.
+    let manifest = format!("{before}:./Cargo.toml");
+    if git(root, &["ls-tree", "--name-only", "--end-of-options", before, "./Cargo.toml"])?.is_empty() {
+        return Ok(None);
+    }
+    manifest::find_version(&git(root, &["show", "--end-of-options", &manifest])?).with_context(|| manifest)
 }
 
 /// Without every tag, a version that is already out would look new and be released twice.

@@ -6,11 +6,15 @@ use toml::{Table, Value};
 
 /// `workspace.package.version`, or `package.version` without a workspace.
 pub(crate) fn version(text: &str) -> anyhow::Result<Version> {
+    find_version(text)?.context("no version in [workspace.package] or [package]")
+}
+
+/// `None` when the manifest can be read and has no version.
+pub(crate) fn find_version(text: &str) -> anyhow::Result<Option<Version>> {
     let table: Table = text.parse()?;
     let workspace = table.get("workspace").and_then(|w| w.get("package"));
     let version = [workspace, table.get("package")].into_iter().flatten().find_map(|p| p.get("version")?.as_str());
-    let version = version.context("no version in [workspace.package] or [package]")?;
-    Version::parse(version).with_context(|| format!("version `{version}`"))
+    version.map(|v| Version::parse(v).with_context(|| format!("version `{v}`"))).transpose()
 }
 
 /// The workspace's own crates (path dependencies) that are pinned to another version: crates.io
@@ -38,6 +42,16 @@ mod tests {
         assert_eq!(version(root).unwrap().to_string(), "2.0.0");
         for bad in ["", "[package]\nname = 'a'", "[package]\nversion = '1.0'", "not toml"] {
             assert!(version(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn no_version_is_not_an_unreadable_one() {
+        for none in ["", "[package]\nname = 'a'", "[workspace]\nmembers = []"] {
+            assert_eq!(find_version(none).unwrap(), None, "{none:?}");
+        }
+        for bad in ["[package]\nversion = '1.0'", "<<<<<<< HEAD\n[package]\nversion = '1.0.0'"] {
+            assert!(find_version(bad).is_err(), "{bad:?}");
         }
     }
 
