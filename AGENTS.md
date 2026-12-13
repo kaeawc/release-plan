@@ -51,4 +51,7 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 
 ## Next
 
-1. Run beside rust-build's `scripts/release/version.sh` through one real release, then replace it.
+rust-build's Release workflow runs the pinned release (its `scripts/release/plan.sh`). Left:
+
+1. Take over the `plan` step of the release workflow every tool shares. That step releases any version without a tag,
+   while `push` skips a version that the push didn't raise. The owner settles which is right first.

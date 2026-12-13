@@ -172,6 +172,14 @@ mod tests {
     }
 
     #[test]
+    fn only_a_prerelease_says_so() {
+        for (version, want) in [("1.0.0", "false"), ("1.0.0-rc.1", "true"), ("1.0.0+build.1", "false")] {
+            let printed = decide(&v(version), &push(None, false), None).unwrap().to_string();
+            assert_eq!(printed.lines().last(), Some(format!("prerelease={want}").as_str()), "{version}");
+        }
+    }
+
+    #[test]
     fn a_push_releases_a_higher_version_once() {
         assert_eq!(mode("1.1.0", push(Some("1.0.0"), false)), Some(Mode::Release));
         assert_eq!(mode("0.1.0", push(None, false)), Some(Mode::Release));
