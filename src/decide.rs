@@ -25,7 +25,8 @@ pub(crate) enum Event {
         build_change: Option<String>,
         /// The version where it branched from the base, if there was one.
         before: Option<Version>,
-        /// Whether the current version already has its tag.
+        /// Whether the current version already has its tag. Also true when the version stays the same in
+        /// a shallow clone, which may lack the tag: there it only adds to the reason.
         tagged: bool,
     },
 }
@@ -54,13 +55,17 @@ pub(crate) struct Decision {
     version: Version,
 }
 
+/// Said of a version that stays the same.
+fn unreleased(version: &Version, tagged: bool) -> String {
+    if tagged { String::new() } else { format!(", and there is no v{version} tag here") }
+}
+
 /// What a push to the main branch decides; a pull request asks what its merge would.
 fn push(version: &Version, before: Option<&Version>, tagged: bool) -> anyhow::Result<(Mode, String)> {
     Ok(match before {
         Some(before) if before == version => {
             // A release that failed partway is finished by its own run, not by the next push.
-            let unreleased = if tagged { String::new() } else { format!(", and there is no v{version} tag here") };
-            (Mode::Skip, format!("the version is still {version}{unreleased}"))
+            (Mode::Skip, format!("the version is still {version}{}", unreleased(version, tagged)))
         }
         _ if tagged => (Mode::Skip, format!("v{version} already exists")),
         Some(before) => {
@@ -88,20 +93,19 @@ pub(crate) fn decide(version: &Version, event: &Event, changelog: Option<&Change
             releases = decided.0 == Mode::Release;
             decided
         }
-        Event::PullRequest { release, build_change, before, tagged } => match push(version, before.as_ref(), *tagged)? {
-            (Mode::Release, why) => {
-                releases = true;
-                (Mode::DryRun, format!("merging this releases: {why}"))
+        Event::PullRequest { release, build_change, before, tagged } => {
+            let (merged, why) = push(version, before.as_ref(), *tagged)?;
+            releases = merged == Mode::Release || *release;
+            // Past the first arm, a version without a tag is the same as before. A workflow that
+            // releases any version without one would release it on the merge.
+            let unreleased = unreleased(version, *tagged);
+            match build_change {
+                _ if merged == Mode::Release => (Mode::DryRun, format!("merging this releases: {why}")),
+                _ if *release => (Mode::DryRun, format!("a release pull request{unreleased}")),
+                Some(path) => (Mode::DryRun, format!("{path} changes how releases are built{unreleased}")),
+                None => (Mode::Skip, format!("the pull request doesn't touch the release build{unreleased}")),
             }
-            _ if *release => {
-                releases = true;
-                (Mode::DryRun, "a release pull request".into())
-            }
-            _ => match build_change {
-                Some(path) => (Mode::DryRun, format!("{path} changes how releases are built")),
-                None => (Mode::Skip, "the pull request doesn't touch the release build".into()),
-            },
-        },
+        }
     };
     // A release can't be fixed forward, and a pull request that releases is the last place to say so before main.
     if let Some(c) = changelog
@@ -214,10 +218,12 @@ mod tests {
             assert_eq!(mode("1.0.0", pr(false, Some("Dockerfile"), before, tagged)), Some(Mode::DryRun), "{before:?} {tagged}");
             assert_eq!(mode("1.0.0", pr(false, None, before, tagged)), Some(Mode::Skip), "{before:?} {tagged}");
         }
-        let why = |event| decide(&v("1.0.0"), &event, None).unwrap().why;
-        assert_eq!(why(pr(true, None, Some("1.0.0"), false)), "a release pull request");
-        assert_eq!(why(pr(false, Some("ci/a"), Some("1.0.0"), false)), "ci/a changes how releases are built");
-        assert_eq!(why(pr(false, None, Some("1.0.0"), false)), "the pull request doesn't touch the release build");
+        for (tagged, end) in [(true, ""), (false, ", and there is no v1.0.0 tag here")] {
+            let why = |release, path| decide(&v("1.0.0"), &pr(release, path, Some("1.0.0"), tagged), None).unwrap().why;
+            assert_eq!(why(true, None), format!("a release pull request{end}"));
+            assert_eq!(why(false, Some("ci/a")), format!("ci/a changes how releases are built{end}"));
+            assert_eq!(why(false, None), format!("the pull request doesn't touch the release build{end}"));
+        }
     }
 
     #[test]

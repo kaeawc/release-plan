@@ -42,7 +42,8 @@ The version is `workspace.package.version` in the root `Cargo.toml`, or `package
 | Manual run | | Always | |
 
 A push releases a version only when it raised it. If that release failed, rerun the failed run: the next push skips the
-version, and its `why` says that the tag is missing.
+version, and its `why` says that the tag is missing. So does a pull request's that keeps that version, if the clone is
+complete: a workflow that releases any version without a tag would release it on the merge.
 
 A pull request is compared with its merge base with `--base`, not the base's tip, and asks what the push to main would
 decide once it is merged: a version that went up and has no tag rehearses, whatever the branch is called, and one that
