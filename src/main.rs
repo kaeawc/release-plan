@@ -49,7 +49,8 @@ enum Cmd {
         /// The pull request's branch.
         #[arg(long)]
         branch: String,
-        /// The commit it would be merged into, compared at their merge base.
+        /// The commit it would be merged into, compared at their merge base. On GitHub's merge commit
+        /// that is `HEAD^1`; the event's `base.sha` can be older.
         #[arg(long)]
         base: String,
         /// A path that decides how releases are built; a directory ends in `/` (repeatable).
@@ -95,7 +96,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Pr { branch, base, build_paths, release_prefix, changelog } => {
             // Not the base's tip: a branch that fell behind would look as if it undid what the base gained.
             let fork = git(root, &["merge-base", "--end-of-options", &base, "HEAD"])
-                .with_context(|| format!("no merge base of `{base}` and HEAD"))?;
+                .with_context(|| format!("can't find the merge base of `{base}` and HEAD"))?;
             let fork = fork.trim();
             let before = version_at(root, fork)?;
             // Tags matter only to a version that merging would change.

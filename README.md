@@ -22,7 +22,7 @@ cargo install --locked --git https://github.com/kaeawc/release-plan
 ```bash
 release-plan push --before "$BEFORE" >> "$GITHUB_OUTPUT"    # a push to main
 release-plan tag "$TAG" >> "$GITHUB_OUTPUT"                 # a pushed tag
-release-plan pr --branch "$HEAD_REF" --base "$BASE" --build-path ci/Dockerfile --build-path scripts/release/
+release-plan pr --branch "$HEAD_REF" --base HEAD^1 --build-path ci/Dockerfile --build-path scripts/release/
 release-plan push --before "$BEFORE" --changelog CHANGELOG.md   # refuse a release the changelog doesn't cover
 release-plan check desktop/Cargo.toml                       # do all the versions agree?
 ```
@@ -38,6 +38,10 @@ The version is `workspace.package.version` in the root `Cargo.toml`, or `package
 A pull request is compared with its merge base with `--base`, not the base's tip, and asks what the push to main would
 decide once it is merged: a version that went up and has no tag rehearses, whatever the branch is called, and one that
 went down to a version with no tag is an error now, before the merge.
+
+In GitHub Actions, pass `--base HEAD^1`: `actions/checkout` checks out the pull request merged into main, and its first
+parent is the main it was merged into. Don't pass `github.event.pull_request.base.sha`. It can be older, and then what
+main gained since counts as the pull request's.
 
 `tag`, `push` and `pr` take `--changelog <PATH>`, relative to `--root`. A `release`, or a pull request that would
 release or is on a release branch, then needs an entry for the version: a `## ` heading for exactly that version
@@ -58,7 +62,7 @@ request, including before a version's first release.
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge
-base's, but the merge base must be in the clone.
+base's; until then `fetch-depth: 2` is enough for `--base HEAD^1`.
 
 ## Limits
 

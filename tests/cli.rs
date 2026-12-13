@@ -107,6 +107,26 @@ fn a_stale_branch_is_compared_with_where_it_left_main() {
     assert_eq!((code, out.lines().next()), (Some(0), Some("mode=skip")), "main's version bump and build file aren't the branch's");
 }
 
+/// GitHub checks out the pull request merged into main's tip, which can be newer than the event's base.
+#[test]
+fn on_a_merge_commit_the_first_parent_is_the_base() {
+    let root = repo("pr-merge-commit");
+    git(&root, &["checkout", "-q", "-b", "fix", "HEAD^"]);
+    std::fs::write(root.join("fix.txt"), "fix\n").expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "fix"]);
+    git(&root, &["checkout", "-q", "--detach", "HEAD^"]);
+    set_version(&root, "1.2.0");
+    git(&root, &["merge", "-q", "--no-ff", "-m", "merge", "fix"]);
+    let first_line = |base: &str| {
+        let (code, out) = release_plan(&root, &["pr", "--branch", "fix", "--base", base]);
+        assert_eq!(code, Some(0));
+        out.lines().next().unwrap_or_default().to_owned()
+    };
+    assert_eq!(first_line("HEAD^1"), "mode=skip", "main raised the version, not the pull request");
+    assert_eq!(first_line("v1.0.0"), "mode=dry-run", "an older base blames the pull request");
+}
+
 #[test]
 fn a_pull_request_needs_a_base_it_shares_with_its_history() {
     let root = repo("pr-base");
