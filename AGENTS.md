@@ -54,7 +54,7 @@ until you find the one that broke it, then fix forward:
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ```
 
-With [one-unit](https://github.com/kaeawc/one-unit) installed, one local command finds it, about 3 s a commit:
+With [one-unit](https://github.com/tinkworks/one-unit) installed, one local command finds it, about 3 s a commit:
 
 ```bash
 one-unit test release-plan::cli <name> --range <last green sha>..origin/main

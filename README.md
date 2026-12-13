@@ -18,7 +18,7 @@ cargo binstall release-plan            # a prebuilt binary
 cargo install --locked release-plan    # from source
 ```
 
-Or unpack `release-plan-<target>-v<version>.tar.gz` from the [releases](https://github.com/kaeawc/release-plan/releases):
+Or unpack `release-plan-<target>-v<version>.tar.gz` from the [releases](https://github.com/tinkworks/release-plan/releases):
 Linux (x86-64 and ARM, static) and macOS (Apple silicon), each with a `.sha256`.
 
 ## Use
