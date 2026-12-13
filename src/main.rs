@@ -144,7 +144,9 @@ fn version_at(root: &Path, before: &str) -> anyhow::Result<Option<Version>> {
     if !before.is_empty() && before.bytes().all(|b| b == b'0') {
         return Ok(None);
     }
+    // Git says nothing more with --quiet, so neither does the error.
     git(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{before}^{{commit}}")])
+        .ok()
         .with_context(|| format!("no commit `{before}` here"))?;
     Ok(git(root, &["show", "--end-of-options", &format!("{before}:./Cargo.toml")]).ok().and_then(|t| manifest::version(&t).ok()))
 }
