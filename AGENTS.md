@@ -2,6 +2,15 @@
 
 Decides what a push, tag or pull request would release, before anything builds.
 
+## Map
+
+- `src/decide.rs`: the decision, from an event to `release`, `dry-run` or `skip`. No git, files or clock.
+- `src/manifest.rs`: versions in `Cargo.toml`.
+- `src/main.rs`: commands; gathers the facts from git.
+
+A wrong release can't be fixed forward. If a fact is missing, exit 2 and say which; never guess. Every rule in
+`decide` has a test for the case on each side of it.
+
 ## Rules
 
 - Work on a branch and open a pull request. Never push to `main`.
@@ -33,3 +42,8 @@ until you find the one that broke it, then fix forward:
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ```
+
+## Next
+
+1. Run beside rust-build's `scripts/release/version.sh` through one real release, then replace it.
+2. Check that the changelog has an entry for the version.

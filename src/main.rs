@@ -1,14 +1,134 @@
 //! Decides what a push, tag or pull request would release, before anything builds.
 
-use std::process::ExitCode;
+mod decide;
+mod manifest;
 
-use clap::Parser;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use anyhow::{Context, bail, ensure};
+use clap::{Parser, Subcommand};
+use semver::Version;
+
+use decide::{Event, decide};
 
 #[derive(Parser)]
-#[command(name = "release-plan", version, about)]
-struct Cli {}
+#[command(
+    name = "release-plan",
+    version,
+    about,
+    after_help = "Exit codes: 0 decided or in agreement, 1 the versions disagree, 2 can't decide."
+)]
+struct Cli {
+    /// The repository, whose root Cargo.toml holds the version.
+    #[arg(long, short = 'C', default_value = ".")]
+    root: PathBuf,
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// A tag was pushed: release it if it matches the version.
+    Tag { name: String },
+    /// Commits were pushed to the main branch: release if they changed the version.
+    Push {
+        /// The commit the branch was at before.
+        #[arg(long)]
+        before: String,
+    },
+    /// A pull request: rehearse the release if it is one, or if it changes how releases are built.
+    Pr {
+        /// The pull request's branch.
+        #[arg(long)]
+        branch: String,
+        /// The commit it is compared with.
+        #[arg(long)]
+        base: String,
+        /// A path that decides how releases are built; a directory ends in `/` (repeatable).
+        #[arg(long = "build-path", value_name = "PATH")]
+        build_paths: Vec<String>,
+        #[arg(long, default_value = "release/")]
+        release_prefix: String,
+    },
+    /// Check that the workspace's own crates, and these other manifests, all carry its version.
+    Check { manifests: Vec<PathBuf> },
+}
 
 fn main() -> ExitCode {
-    let Cli {} = Cli::parse();
-    ExitCode::SUCCESS
+    match run(Cli::parse()) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("release-plan: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    let root = cli.root.as_path();
+    let text = read(&root.join("Cargo.toml"))?;
+    let version = manifest::version(&text).context("Cargo.toml")?;
+    let event = match cli.command {
+        Cmd::Check { manifests } => return check(root, &version, &text, &manifests),
+        Cmd::Tag { name } => Event::Tag { name },
+        Cmd::Push { before } => {
+            // Without every tag, a version that is already out would look new and be released twice.
+            ensure!(
+                git(root, &["rev-parse", "--is-shallow-repository"])?.trim() == "false",
+                "a shallow clone may lack tags: fetch everything first"
+            );
+            Event::Push { before: version_at(root, &before)?, tagged: tag_exists(root, &version)? }
+        }
+        Cmd::Pr { branch, base, build_paths, release_prefix } => {
+            let changed = git(root, &["diff", "--name-only", "--no-renames", "-z", "--end-of-options", &base, "HEAD", "--"])?;
+            let hits = |p: &&str| build_paths.iter().any(|b| if b.ends_with('/') { p.starts_with(b) } else { p == b });
+            let build_change = changed.split_terminator('\0').find(hits).map(str::to_owned);
+            Event::PullRequest { release: branch.starts_with(&release_prefix), build_change }
+        }
+    };
+    print!("{}", decide(&version, &event)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn check(root: &Path, version: &Version, text: &str, manifests: &[PathBuf]) -> anyhow::Result<ExitCode> {
+    let mut problems = manifest::stale_pins(text, version)?;
+    for path in manifests {
+        let other = manifest::version(&read(&root.join(path))?).with_context(|| format!("{}", path.display()))?;
+        if other != *version {
+            problems.push(format!("{} has version {other}, not {version}", path.display()));
+        }
+    }
+    for p in &problems {
+        println!("{p}");
+    }
+    Ok(if problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+/// The version at `before`; `None` when there is nothing to compare with: the branch's first push
+/// (GitHub sends zeros), or a commit from before the manifest had a version.
+fn version_at(root: &Path, before: &str) -> anyhow::Result<Option<Version>> {
+    if !before.is_empty() && before.bytes().all(|b| b == b'0') {
+        return Ok(None);
+    }
+    git(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{before}^{{commit}}")])
+        .with_context(|| format!("no commit `{before}` here"))?;
+    Ok(git(root, &["show", "--end-of-options", &format!("{before}:./Cargo.toml")]).ok().and_then(|t| manifest::version(&t).ok()))
+}
+
+fn tag_exists(root: &Path, version: &Version) -> anyhow::Result<bool> {
+    let tag = format!("v{version}");
+    Ok(git(root, &["tag", "--list", &tag])?.lines().any(|l| l == tag))
+}
+
+fn read(path: &Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))
+}
+
+fn git(root: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let out = Command::new("git").arg("-C").arg(root).args(args).output().context("start git")?;
+    if !out.status.success() {
+        bail!("git {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
