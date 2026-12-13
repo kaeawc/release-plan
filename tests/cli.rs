@@ -103,6 +103,19 @@ fn a_version_is_the_first_only_if_the_manifest_before_had_none() {
 }
 
 #[test]
+fn a_manual_run_needs_no_history() {
+    let root = repo("manual");
+    let want = "mode=dry-run\nwhy=started by hand\nversion=1.1.0\ntag=v1.1.0\nprerelease=false\n";
+    assert_eq!(release_plan(&root, &["manual"]), (Some(0), want.into()));
+    git(&root, &["tag", "v1.1.0"]);
+    assert_eq!(release_plan(&root, &["manual"]), (Some(0), want.into()), "a version that is out can be rehearsed");
+    std::fs::remove_dir_all(root.join(".git")).expect("remove");
+    assert_eq!(release_plan(&root, &["manual"]), (Some(0), want.into()));
+    std::fs::remove_file(root.join("Cargo.toml")).expect("remove");
+    assert_eq!(release_plan(&root, &["manual"]), (Some(2), String::new()), "no version");
+}
+
+#[test]
 fn a_shallow_clone_cannot_decide_a_push() {
     let root = repo("full");
     let shallow = root.with_file_name("shallow");
