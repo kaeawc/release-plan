@@ -93,18 +93,24 @@ jobs:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
       - run: pip install --user --no-deps actionlint-py==1.7.12.25
       - run: cargo deny --locked check
+      # Prebuilt, each checked against its SHA-256.
+      - name: Install lock-rules and repo-rules
+        run: |
+          while read -r tool version sha256; do
+            archive="$tool-x86_64-unknown-linux-musl-v$version.tar.gz"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" "https://github.com/kaeawc/$tool/releases/download/v$version/$archive"
+            echo "$sha256  $RUNNER_TEMP/$archive" | sha256sum --check --quiet
+            tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" "$tool"
+          done <<'TOOLS'
+          lock-rules 0.3.0 534a267857e7d80ef3de706963a347f549a1038be71b51edd8b3fc7d7dc7f02a
+          repo-rules 0.2.0 42f52f10ef5cea33f67f2e6228ae37bce487c1eb624527e78d6c0d6701677475
+          TOOLS
       # cargo-deny judges duplicates and sources. This shows the change, and fails on a changed checksum.
       - name: lock-rules
         if: github.event_name == 'pull_request'
-        env:
-          VERSION: 0.2.0
-          SHA256: b7e01d70b917f8b283366576d8bd2366f6c9b856bf1ce96d7c641b825c27a422
-        run: |
-          archive="lock-rules-x86_64-unknown-linux-musl-v$VERSION.tar.gz"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" "https://github.com/kaeawc/lock-rules/releases/download/v$VERSION/$archive"
-          echo "$SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --quiet
-          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/lock-rules" --base HEAD^1 --warn duplicate --warn source
+        run: '"$RUNNER_TEMP/lock-rules" --base HEAD^1 --warn duplicate --warn source --github'
+      - name: repo-rules
+        run: '"$RUNNER_TEMP/repo-rules" check'
       - run: cargo shear
       - run: actionlint
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
