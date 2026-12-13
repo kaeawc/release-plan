@@ -22,7 +22,7 @@ cargo install --locked --git https://github.com/kaeawc/release-plan
 ```bash
 release-plan push --before "$BEFORE" >> "$GITHUB_OUTPUT"    # a push to main
 release-plan tag "$TAG" >> "$GITHUB_OUTPUT"                 # a pushed tag
-release-plan pr --branch "$HEAD_REF" --base "$BASE" --build-path ci/Dockerfile --build-path scripts/release/
+release-plan pr --branch "$HEAD_REF" --base HEAD^1 --build-path ci/Dockerfile --build-path scripts/release/
 release-plan push --before "$BEFORE" --changelog CHANGELOG.md   # refuse a release the changelog doesn't cover
 release-plan check desktop/Cargo.toml                       # do all the versions agree?
 ```
@@ -33,14 +33,22 @@ The version is `workspace.package.version` in the root `Cargo.toml`, or `package
 | --- | --- | --- | --- |
 | Push | The version went up and has no tag | | It didn't change, or its tag exists |
 | Tag | The tag is the version | | |
-| Pull request | | Its branch starts with `release/`, or it changes a `--build-path` | Anything else |
+| Pull request | | Merging it would release, its branch starts with `release/`, or it changes a `--build-path` | Anything else |
 
-`tag`, `push` and `pr` take `--changelog <PATH>`, relative to `--root`. A `release`, or a pull request on a release
-branch, then needs an entry for the version: a `## ` heading for exactly that version (`## [1.2.0] - 2026-12-12`,
-`## 1.2.0`, `## v1.2.0`; `1.2.0-rc.1` is another version, `## [Unreleased]` is none) with a line under it that isn't
-blank, a deeper heading or a link definition. A `skip`, or a `dry-run` only because of a `--build-path`, needs none, but
-the file must still be readable. It isn't part of `check`, which runs on every pull request, including before a
-version's first release.
+A pull request is compared with its merge base with `--base`, not the base's tip, and asks what the push to main would
+decide once it is merged: a version that went up and has no tag rehearses, whatever the branch is called, and one that
+went down to a version with no tag is an error now, before the merge.
+
+In GitHub Actions, pass `--base HEAD^1`: `actions/checkout` checks out the pull request merged into main, and its first
+parent is the main it was merged into. Don't pass `github.event.pull_request.base.sha`. It can be older, and then what
+main gained since counts as the pull request's.
+
+`tag`, `push` and `pr` take `--changelog <PATH>`, relative to `--root`. A `release`, or a pull request that would
+release or is on a release branch, then needs an entry for the version: a `## ` heading for exactly that version
+(`## [1.2.0] - 2026-12-12`, `## 1.2.0`, `## v1.2.0`; `1.2.0-rc.1` is another version, `## [Unreleased]` is none) with a
+line under it that isn't blank, a deeper heading or a link definition. A `skip`, or a `dry-run` only because of a
+`--build-path`, needs none, but the file must still be readable. It isn't part of `check`, which runs on every pull
+request, including before a version's first release.
 
 `check` compares the exact versions the workspace pins its own crates to, and any other manifests you name.
 
@@ -50,10 +58,11 @@ version's first release.
 | --- | --- |
 | 0 | Decided, or the versions agree |
 | 1 | `check`: the versions disagree |
-| 2 | Can't decide: a tag that isn't the version, a version that went down, a shallow clone, a `--changelog` with no entry for the version or that can't be read |
+| 2 | Can't decide: a tag that isn't the version, a version that went down, no merge base for `pr`, a shallow clone, a `--changelog` with no entry for the version or that can't be read |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
-in `actions/checkout`, set `fetch-depth: 0`.
+in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge
+base's; until then `fetch-depth: 2` is enough for `--base HEAD^1`.
 
 ## Limits
 
