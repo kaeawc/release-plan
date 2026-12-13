@@ -54,7 +54,7 @@ enum Cmd {
         #[arg(long)]
         base: String,
         /// A path that decides how releases are built, from the top of the repository even when `--root` is
-        /// below it; a directory ends in `/` (repeatable).
+        /// below it; a directory ends in `/` (repeatable). One that matches nothing is an error.
         #[arg(long = "build-path", value_name = "PATH")]
         build_paths: Vec<String>,
         #[arg(long, default_value = "release/")]
@@ -102,8 +102,19 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let fork = fork.trim();
             let (before, tagged) = compare_with(root, fork, &version)?;
             let changed = git(root, &["diff", "--name-only", "--no-renames", "-z", "--end-of-options", fork, "HEAD", "--"])?;
-            let hits = |p: &&str| build_paths.iter().any(|b| if b.ends_with('/') { p.starts_with(b) } else { p == b });
-            let build_change = changed.split_terminator('\0').find(hits).map(str::to_owned);
+            let changed: Vec<&str> = changed.split_terminator('\0').collect();
+            let build_change = changed.iter().find(|p| build_paths.iter().any(|b| covers(b, p))).map(|p| (*p).to_owned());
+            // A typo would never match, and what it should rehearse would be skipped. One that changed is there.
+            let mut unknown: Vec<&str> = build_paths.iter().map(String::as_str).collect();
+            unknown.retain(|b| !changed.iter().any(|p| covers(b, p)));
+            for rev in ["HEAD", &base] {
+                drop_existing(root, rev, &mut unknown)?;
+            }
+            ensure!(
+                unknown.is_empty(),
+                "--build-path matches nothing in HEAD or `{base}`: {} (a directory ends in `/`)",
+                unknown.join(", ")
+            );
             (Event::PullRequest { release: branch.starts_with(&release_prefix), build_change, before, tagged }, changelog)
         }
     };
@@ -117,6 +128,24 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     };
     print!("{}", decide(&version, &event, changelog.as_ref())?);
     Ok(ExitCode::SUCCESS)
+}
+
+/// Whether a `--build-path` covers this file: a whole path, or a directory ending in `/`.
+fn covers(build_path: &str, file: &str) -> bool {
+    if build_path.ends_with('/') { file.starts_with(build_path) } else { file == build_path }
+}
+
+/// Drops the build paths that cover something at `rev`.
+fn drop_existing(root: &Path, rev: &str, build_paths: &mut Vec<&str>) -> anyhow::Result<()> {
+    if build_paths.is_empty() {
+        return Ok(());
+    }
+    let args = [&["ls-tree", "-z", "--full-tree", "--end-of-options", rev, "--"], build_paths.as_slice()].concat();
+    let listed = git(root, &args)?;
+    // `<mode> <type> <object>\t<path>`. A directory named without its `/` is listed, and never matches a change.
+    let there: Vec<(&str, &str)> = listed.split_terminator('\0').filter_map(|l| l.split_once('\t')).collect();
+    build_paths.retain(|b| !there.iter().any(|(kind, path)| covers(b, path) && (b.ends_with('/') || !kind.contains(" tree "))));
+    Ok(())
 }
 
 fn check(root: &Path, version: &Version, text: &str, manifests: &[PathBuf]) -> anyhow::Result<ExitCode> {
