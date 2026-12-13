@@ -71,12 +71,12 @@ jobs:
             pull_request) target/ci/release-plan pr --branch "$BRANCH" --base HEAD^1 --build-path .github/workflows/release.yml ;;
             push) target/ci/release-plan push --before "$BEFORE" ;;
           esac
-      - if: github.event_name == 'pull_request' && steps.setup.outputs.toolchain == 'miss'
+      - if: github.event_name == 'push' && steps.setup.outputs.toolchain == 'miss'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.setup.outputs.toolchain-path }}
           key: ${{ steps.setup.outputs.toolchain-key }}
-      - if: github.event_name == 'pull_request' && contains(fromJSON('["miss", "partial"]'), steps.setup.outputs.deps)
+      - if: github.event_name == 'push' && contains(fromJSON('["miss", "partial"]'), steps.setup.outputs.deps)
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.setup.outputs.deps-path }}
