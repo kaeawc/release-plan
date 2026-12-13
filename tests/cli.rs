@@ -51,6 +51,36 @@ fn a_push_is_decided_from_the_history_and_the_tags() {
 }
 
 #[test]
+fn untagged_releases_what_no_push_raised() {
+    let root = repo("untagged");
+    git(&root, &["tag", "v-next"]);
+    let first = |args: &[&str]| {
+        let (code, out) = release_plan(&root, args);
+        (code, out.lines().take(2).collect::<Vec<_>>().join(" "))
+    };
+    let push = ["push", "--untagged", "--before", "HEAD"];
+    let pr = ["pr", "--untagged", "--branch", "fix", "--base", "HEAD"];
+    assert_eq!(first(&push), (Some(0), "mode=release why=1.1.0 has no tag yet".into()));
+    assert_eq!(first(&pr), (Some(0), "mode=dry-run why=merging this releases: 1.1.0 has no tag yet".into()));
+    git(&root, &["tag", "v1.1.0"]);
+    assert_eq!(first(&push), (Some(0), "mode=skip why=the version is still 1.1.0".into()));
+    assert_eq!(first(&pr).1.split(' ').next(), Some("mode=skip"));
+    // The push that lowers it fails, and so does every one after it.
+    set_version(&root, "1.0.5");
+    assert_eq!(first(&["push", "--untagged", "--before", "HEAD^"]), (Some(2), String::new()));
+    assert_eq!(first(&push), (Some(2), String::new()));
+    assert_eq!(first(&pr), (Some(2), String::new()));
+    // Without every tag it can't tell, even while the version stays the same.
+    let shallow = root.with_file_name("untagged-shallow");
+    let _ = std::fs::remove_dir_all(&shallow);
+    git(&root, &["clone", "-q", "--depth=2", &format!("file://{}", root.display()), shallow.to_str().expect("UTF-8")]);
+    for args in [push.as_slice(), pr.as_slice()] {
+        assert_eq!(release_plan(&shallow, args), (Some(2), String::new()), "{args:?}");
+    }
+    assert_eq!(release_plan(&shallow, &["pr", "--branch", "fix", "--base", "HEAD"]).0, Some(0));
+}
+
+#[test]
 fn the_root_can_be_below_the_top_of_the_repository() {
     let top = repo("below");
     let root = top.join("tool");

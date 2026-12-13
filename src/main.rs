@@ -11,7 +11,7 @@ use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 use semver::Version;
 
-use decide::{Changelog, Event, decide};
+use decide::{Changelog, Event, Policy, decide};
 
 #[derive(Parser)]
 #[command(
@@ -42,6 +42,8 @@ enum Cmd {
         #[arg(long)]
         before: String,
         #[command(flatten)]
+        untagged: UntaggedArg,
+        #[command(flatten)]
         changelog: ChangelogArg,
     },
     /// A pull request: rehearse the release if it is one, if merging it would release, or if it changes how releases are built.
@@ -60,12 +62,21 @@ enum Cmd {
         #[arg(long, default_value = "release/")]
         release_prefix: String,
         #[command(flatten)]
+        untagged: UntaggedArg,
+        #[command(flatten)]
         changelog: ChangelogArg,
     },
     /// The workflow was started by hand: rehearse, whatever the version and the tags are.
     Manual,
     /// Check that the versions the workspace pins its own crates to, and those of these other manifests, are its own.
     Check { manifests: Vec<PathBuf> },
+}
+
+#[derive(clap::Args)]
+struct UntaggedArg {
+    /// A push releases any version without a tag, not only one that it raised. Needs every tag.
+    #[arg(long = "untagged")]
+    on: bool,
 }
 
 #[derive(clap::Args)]
@@ -93,12 +104,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Check { manifests } => return check(root, &version, &text, &manifests),
         Cmd::Manual => (Event::Manual, ChangelogArg { path: None }),
         Cmd::Tag { name, changelog } => (Event::Tag { name }, changelog),
-        Cmd::Push { before, changelog } => {
+        Cmd::Push { before, untagged, changelog } => {
             ensure_all_tags(root)?;
+            let policy = policy(root, &untagged)?;
             let (before, tagged) = compare_with(root, &before, &version)?;
-            (Event::Push { before, tagged }, changelog)
+            (Event::Push { before, tagged, policy }, changelog)
         }
-        Cmd::Pr { branch, base, build_paths, release_prefix, changelog } => {
+        Cmd::Pr { branch, base, build_paths, release_prefix, untagged, changelog } => {
+            let policy = policy(root, &untagged)?;
             // Not the base's tip: a branch that fell behind would look as if it undid what the base gained.
             let fork = git(root, &["merge-base", "--end-of-options", &base, "HEAD"])
                 .with_context(|| format!("can't find the merge base of `{base}` and HEAD"))?;
@@ -118,7 +131,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 "--build-path matches nothing in HEAD or `{base}`: {} (a directory ends in `/`)",
                 unknown.join(", ")
             );
-            (Event::PullRequest { release: branch.starts_with(&release_prefix), build_change, before, tagged }, changelog)
+            (Event::PullRequest { release: branch.starts_with(&release_prefix), build_change, before, tagged, policy }, changelog)
         }
     };
     // Read whatever the event decides, so a file that can't be read is never hidden by a skip.
@@ -171,6 +184,16 @@ fn check(root: &Path, version: &Version, text: &str, manifests: &[PathBuf]) -> a
         println!("{p}");
     }
     Ok(if problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+fn policy(root: &Path, untagged: &UntaggedArg) -> anyhow::Result<Policy> {
+    if !untagged.on {
+        return Ok(Policy::Raised);
+    }
+    // Here the tag decides even while the version stays the same.
+    ensure_all_tags(root)?;
+    let tags = git(root, &["tag", "--list", "v*"])?;
+    Ok(Policy::Untagged { newest: tags.lines().filter_map(|t| Version::parse(t.strip_prefix('v')?).ok()).max() })
 }
 
 /// The version at `before`, and whether the current one has its tag. Tags matter only to a version
