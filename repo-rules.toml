@@ -1,0 +1,22 @@
+# This repository's own rules, checked without compiling anything by https://github.com/kaeawc/repo-rules.
+
+[[agree]]
+id = "msrv"
+why = "clippy must lint for the Rust version we promise"
+at = [
+    { file = "Cargo.toml", pattern = '^rust-version = "(.+)"' },
+    { file = "clippy.toml", pattern = '^msrv = "(.+)"' },
+]
+
+[[forbid]]
+id = "pinned-actions"
+why = "pin actions to a full commit SHA"
+files = [".github/workflows/*.yml"]
+pattern = '\buses: '
+unless = '^[\s-]*uses: +["\x27]?(?:[^@\s]+@[0-9a-f]{40}\b|\./)'
+
+[[forbid]]
+id = "event-base"
+why = "pass --base HEAD^1: the event's base can be older than the main the pull request was merged into"
+files = [".github/workflows/*.yml"]
+pattern = 'pull_request\.base\.sha'
