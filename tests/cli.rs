@@ -54,6 +54,13 @@ fn the_root_can_be_below_the_top_of_the_repository() {
     set_version(&root, "0.2.0");
     let (code, out) = release_plan(&root, &["push", "--before", "HEAD^"]);
     assert_eq!((code, out.lines().nth(1)), (Some(0), Some("why=the version went from 0.1.0 to 0.2.0")));
+    std::fs::write(root.join("build.sh"), "true\n").expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "build"]);
+    for (path, want) in [("tool/build.sh", "mode=dry-run"), ("build.sh", "mode=skip")] {
+        let (code, out) = release_plan(&root, &["pr", "--branch", "fix", "--base", "HEAD^", "--build-path", path]);
+        assert_eq!((code, out.lines().next()), (Some(0), Some(want)), "{path}");
+    }
 }
 
 #[test]

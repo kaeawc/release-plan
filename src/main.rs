@@ -53,7 +53,8 @@ enum Cmd {
         /// that is `HEAD^1`; the event's `base.sha` can be older.
         #[arg(long)]
         base: String,
-        /// A path that decides how releases are built; a directory ends in `/` (repeatable).
+        /// A path that decides how releases are built, from the top of the repository even when `--root` is
+        /// below it; a directory ends in `/` (repeatable).
         #[arg(long = "build-path", value_name = "PATH")]
         build_paths: Vec<String>,
         #[arg(long, default_value = "release/")]
