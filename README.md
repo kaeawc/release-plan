@@ -41,6 +41,9 @@ The version is `workspace.package.version` in the root `Cargo.toml`, or `package
 | Pull request | | Merging it would release, its branch starts with `release/`, or it changes a `--build-path` | Anything else |
 | Manual run | | Always | |
 
+A push releases a version only when it raised it. If that release failed, rerun the failed run: the next push skips the
+version, and its `why` says that the tag is missing.
+
 A pull request is compared with its merge base with `--base`, not the base's tip, and asks what the push to main would
 decide once it is merged: a version that went up and has no tag rehearses, whatever the branch is called, and one that
 went down to a version with no tag is an error now, before the merge.
@@ -56,10 +59,10 @@ is an error, so a typo can't hide a change. When a pull request removes a build 
 `tag`, `push` and `pr` take `--changelog <PATH>`, relative to `--root`. A `release`, or a pull request that would
 release or is on a release branch, then needs an entry for the version: a heading of any level for exactly that
 version (`## [1.2.0] - 2026-12-12`, `# 1.2.0`, `### v1.2.0`; `1.2.0-rc.1` is another version, `## [Unreleased]` is none)
-with something under it before the next release's heading or a heading with fewer `#`. Only the package's own name may come first (`## mdBook 0.5.4`). Blank
-lines, other headings, link definitions, HTML comments and `---` aren't something. A `skip`, or a `dry-run` only
-because of a `--build-path`, needs none, but the file must still be readable. It isn't part of `check`, which runs on
-every pull request, including before a version's first release.
+with something under it before the next release's heading or a heading with fewer `#`. Only the package's own name may
+come first (`## mdBook 0.5.4`). Blank lines, other headings, link definitions, HTML comments and `---` aren't
+something. A `skip`, or a `dry-run` only because of a `--build-path`, needs none, but the file must still be readable.
+It isn't part of `check`, which runs on every pull request, including before a version's first release.
 
 `check` compares the exact versions the workspace pins its own crates to (`[workspace.dependencies]` with a `path` and a
 `version`), and any other manifests you name. With neither, there is nothing to check, and that is an error.
