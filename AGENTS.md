@@ -32,8 +32,8 @@ A wrong release can't be fixed forward. If a fact is missing, exit 2 and say whi
 cargo fmt --check && cargo lint && cargo t
 ```
 
-CI also runs `cargo deny`, `cargo shear`, actionlint, zizmor, shellcheck and typos. `ci` is the one check to
-require.
+CI also runs `cargo deny`, `lock-rules`, `cargo shear`, actionlint, zizmor, shellcheck and typos. `ci` is the one
+check to require.
 
 ## Main is red
 
