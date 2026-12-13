@@ -13,18 +13,16 @@ pub(crate) fn version(text: &str) -> anyhow::Result<Version> {
     Version::parse(version).with_context(|| format!("version `{version}`"))
 }
 
-/// The workspace's own crates (path dependencies) that are pinned to another version: crates.io
+/// The versions the workspace pins its own crates (path dependencies) to, by name: crates.io
 /// resolves a published crate's siblings by that pin.
-pub(crate) fn stale_pins(text: &str, version: &Version) -> anyhow::Result<Vec<String>> {
+pub(crate) fn pins(text: &str) -> anyhow::Result<Vec<(String, String)>> {
     let table: Table = text.parse()?;
     let dependencies = table.get("workspace").and_then(|w| w.get("dependencies")).and_then(Value::as_table);
-    let want = [version.to_string(), format!("={version}")];
-    let stale = |(name, dep): (&String, &Value)| {
+    let pin = |(name, dep): (&String, &Value)| {
         dep.get("path")?;
-        let pin = dep.get("version")?.as_str()?;
-        (!want.iter().any(|w| w == pin)).then(|| format!("Cargo.toml pins {name} to {pin}, not {version}"))
+        Some((name.clone(), dep.get("version")?.as_str()?.to_owned()))
     };
-    Ok(dependencies.into_iter().flatten().filter_map(stale).collect())
+    Ok(dependencies.into_iter().flatten().filter_map(pin).collect())
 }
 
 #[cfg(test)]
@@ -42,11 +40,10 @@ mod tests {
     }
 
     #[test]
-    fn a_pin_left_behind_is_found() {
+    fn only_the_workspaces_own_crates_are_pins() {
         let text = "[workspace.dependencies]\na = { path = 'a', version = '=1.0.0' }\nb = { path = 'b', version = '=1.1.0' }\n\
                     c = { path = 'c' }\nserde = { version = '1' }\n";
-        let version = Version::parse("1.1.0").unwrap();
-        assert_eq!(stale_pins(text, &version).unwrap(), ["Cargo.toml pins a to =1.0.0, not 1.1.0"]);
-        assert_eq!(stale_pins("[package]\nname = 'a'", &version).unwrap(), [""; 0]);
+        assert_eq!(pins(text).unwrap(), [("a".into(), "=1.0.0".into()), ("b".into(), "=1.1.0".into())]);
+        assert_eq!(pins("[package]\nname = 'a'").unwrap(), []);
     }
 }

@@ -70,7 +70,6 @@ jobs:
           BRANCH: ${{ github.head_ref }}
           BEFORE: ${{ github.event.before }}
         run: |
-          target/ci/release-plan check
           case "$EVENT" in
             pull_request) target/ci/release-plan pr --branch "$BRANCH" --base HEAD^1 --build-path .github/workflows/release.yml ;;
             push) target/ci/release-plan push --before "$BEFORE" ;;

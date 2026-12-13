@@ -54,7 +54,8 @@ line under it that isn't blank, a deeper heading or a link definition. A `skip`,
 `--build-path`, needs none, but the file must still be readable. It isn't part of `check`, which runs on every pull
 request, including before a version's first release.
 
-`check` compares the exact versions the workspace pins its own crates to, and any other manifests you name.
+`check` compares the exact versions the workspace pins its own crates to (`[workspace.dependencies]` with a `path` and a
+`version`), and any other manifests you name. With neither, there is nothing to check, and that is an error.
 
 ## Exit codes
 
@@ -62,7 +63,7 @@ request, including before a version's first release.
 | --- | --- |
 | 0 | Decided, or the versions agree |
 | 1 | `check`: the versions disagree |
-| 2 | Can't decide: a tag that isn't the version, a version that went down, no merge base for `pr`, a shallow clone, a `--changelog` with no entry for the version or that can't be read |
+| 2 | Can't decide: a tag that isn't the version, a version that went down, no merge base for `pr`, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge
