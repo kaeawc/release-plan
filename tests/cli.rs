@@ -57,9 +57,9 @@ fn the_root_can_be_below_the_top_of_the_repository() {
     std::fs::write(root.join("build.sh"), "true\n").expect("write");
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-qm", "build"]);
-    for (path, want) in [("tool/build.sh", "mode=dry-run"), ("build.sh", "mode=skip")] {
+    for (path, want) in [("tool/build.sh", Some("mode=dry-run")), ("tool/Cargo.toml", Some("mode=skip")), ("build.sh", None)] {
         let (code, out) = release_plan(&root, &["pr", "--branch", "fix", "--base", "HEAD^", "--build-path", path]);
-        assert_eq!((code, out.lines().next()), (Some(0), Some(want)), "{path}");
+        assert_eq!((code, out.lines().next()), (Some(if want.is_some() { 0 } else { 2 }), want), "{path}");
     }
 }
 
@@ -127,6 +127,10 @@ fn a_shallow_clone_cannot_decide_a_push() {
 #[test]
 fn a_pull_request_rehearses_only_release_changes() {
     let root = repo("pr");
+    std::fs::create_dir(root.join("ci")).expect("mkdir");
+    std::fs::write(root.join("ci/Dockerfile"), "FROM scratch\n").expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "build"]);
     // The version stays 1.1.0; only Cargo.toml changes.
     std::fs::write(root.join("Cargo.toml"), "[package]\nversion = \"1.1.0\"\n# touched\n").expect("write");
     git(&root, &["commit", "-qam", "touch"]);
@@ -148,17 +152,32 @@ fn a_build_path_is_a_whole_file_or_a_directory() {
     std::fs::write(root.join("ci/Dockerfile"), "FROM scratch\n").expect("write");
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-qm", "build"]);
-    let mode = |path: &str| {
-        let (code, out) = release_plan(&root, &["pr", "--branch", "fix", "--base", "HEAD^", "--build-path", path]);
-        assert_eq!(code, Some(0));
-        out.lines().next().unwrap_or_default().to_owned()
+    let pr = |paths: &[&str]| {
+        let mut args = vec!["pr", "--branch", "fix", "--base", "HEAD^"];
+        args.extend(paths.iter().flat_map(|p| ["--build-path", p]));
+        let (code, out) = release_plan(&root, &args);
+        (code, out.lines().next().unwrap_or_default().to_owned())
     };
-    for (path, want) in [("ci/", "dry-run"), ("ci/Dockerfile", "dry-run"), ("ci/Docker", "skip"), ("ci", "skip")] {
-        assert_eq!(mode(path), format!("mode={want}"), "{path}");
+    let decided = |mode: &str| (Some(0), format!("mode={mode}"));
+    let error = (Some(2), String::new());
+    assert_eq!(pr(&["ci/"]), decided("dry-run"));
+    assert_eq!(pr(&["ci/Dockerfile"]), decided("dry-run"));
+    assert_eq!(pr(&["Cargo.toml"]), decided("skip"), "there, and unchanged");
+    for typo in ["ci/Docker", "ci", "c/", "Cargo.toml/", "./ci/", "ci/*", "/ci/", ""] {
+        assert_eq!(pr(&[typo]), error, "{typo:?}");
+        assert_eq!(pr(&["ci/", typo]), error, "{typo:?} beside one that matches");
     }
     git(&root, &["mv", "ci/Dockerfile", "Dockerfile"]);
     git(&root, &["commit", "-qm", "move"]);
-    assert_eq!(mode("ci/"), "mode=dry-run", "a file moved out of a build path changes it");
+    assert_eq!(pr(&["ci/"]), decided("dry-run"), "a file moved out of a build path changes it");
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "later"]);
+    assert_eq!(pr(&["ci/"]), error, "gone before this pull request");
+    std::fs::create_dir_all(root.join("ci")).expect("mkdir");
+    std::fs::write(root.join("ci/a"), "a\n").expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "back"]);
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "later"]);
+    assert_eq!(pr(&["ci/", "Cargo.toml"]), decided("skip"), "a directory, unchanged");
 }
 
 #[test]
