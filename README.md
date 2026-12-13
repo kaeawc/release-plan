@@ -62,7 +62,7 @@ request, including before a version's first release.
 | --- | --- |
 | 0 | Decided, or the versions agree |
 | 1 | `check`: the versions disagree |
-| 2 | Can't decide: a tag that isn't the version, a version that went down, no merge base for `pr`, a shallow clone, a `--changelog` with no entry for the version or that can't be read |
+| 2 | Can't decide: a tag that isn't the version, a version that went down, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a shallow clone, a `--changelog` with no entry for the version or that can't be read |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge

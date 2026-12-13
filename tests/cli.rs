@@ -57,6 +57,45 @@ fn the_root_can_be_below_the_top_of_the_repository() {
 }
 
 #[test]
+fn a_version_is_the_first_only_if_the_manifest_before_had_none() {
+    let root = repo("first");
+    let commit = |manifest: Option<&str>| {
+        let path = root.join("Cargo.toml");
+        match manifest {
+            Some(text) => std::fs::write(path, text).expect("write"),
+            None => std::fs::remove_file(path).expect("remove"),
+        }
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "manifest"]);
+    };
+    let first = "mode=release\nwhy=1.2.0 is the first version\n";
+    for (before, want) in [
+        (None, Some(first)),
+        (Some("[workspace]\nmembers = []\n"), Some(first)),
+        (Some("<<<<<<< HEAD\n[package]\nversion = \"1.2.0\"\n"), None),
+        (Some("[package]\nversion = \"1.2\"\n"), None),
+        (Some("[package]\nversion.workspace = true\n"), None),
+    ] {
+        commit(before);
+        set_version(&root, "1.2.0");
+        for args in [&["push", "--before", "HEAD^"][..], &["pr", "--branch", "fix", "--base", "HEAD^"]] {
+            let (code, out) = release_plan(&root, args);
+            match want {
+                Some(_) if args[0] == "pr" => assert!(out.starts_with("mode=dry-run\n"), "{before:?}: {out}"),
+                Some(want) => assert!(out.starts_with(want), "{before:?}: {out}"),
+                None => assert_eq!((code, out), (Some(2), String::new()), "{before:?}"),
+            }
+        }
+    }
+    // The last one above can't be read. Once 1.2.0 is out that no longer matters.
+    git(&root, &["tag", "v1.2.0"]);
+    for args in [&["push", "--before", "HEAD^"][..], &["pr", "--branch", "fix", "--base", "HEAD^"]] {
+        let (code, out) = release_plan(&root, args);
+        assert_eq!((code, out.lines().next()), (Some(0), Some("mode=skip")), "{args:?}");
+    }
+}
+
+#[test]
 fn a_shallow_clone_cannot_decide_a_push() {
     let root = repo("full");
     let shallow = root.with_file_name("shallow");
