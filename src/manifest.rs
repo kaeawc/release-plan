@@ -21,6 +21,12 @@ pub(crate) fn find_version(text: &str) -> anyhow::Result<Option<Version>> {
     Version::parse(text).map(Some).with_context(|| format!("version `{text}`"))
 }
 
+/// `package.name`; a workspace on its own has none.
+pub(crate) fn name(text: &str) -> anyhow::Result<Option<String>> {
+    let table: Table = text.parse()?;
+    Ok(table.get("package").and_then(|p| p.get("name")?.as_str()).map(str::to_owned))
+}
+
 /// The versions the workspace pins its own crates (path dependencies) to, by name: crates.io
 /// resolves a published crate's siblings by that pin.
 pub(crate) fn pins(text: &str) -> anyhow::Result<Vec<(String, String)>> {
@@ -62,6 +68,12 @@ mod tests {
         ] {
             assert!(find_version(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_name_is_the_root_packages() {
+        assert_eq!(name("[package]\nname = 'a'\n[workspace.package]\nversion = '1.0.0'").unwrap().as_deref(), Some("a"));
+        assert_eq!(name("[workspace.package]\nversion = '1.0.0'").unwrap(), None);
     }
 
     #[test]

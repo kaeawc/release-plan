@@ -124,7 +124,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     // Read whatever the event decides, so a file that can't be read is never hidden by a skip.
     let changelog = match changelog.path {
         Some(path) => {
-            let has_entry = changelog::has_entry(&read(&root.join(&path))?, &version);
+            let name = manifest::name(&text).context("Cargo.toml")?;
+            let has_entry = changelog::has_entry(&read(&root.join(&path))?, &version, name.as_deref());
             Some(Changelog { name: path.display().to_string(), has_entry })
         }
         None => None,
