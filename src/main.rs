@@ -36,7 +36,7 @@ enum Cmd {
         #[command(flatten)]
         changelog: ChangelogArg,
     },
-    /// Commits were pushed to the main branch: release if they changed the version.
+    /// Commits were pushed to the main branch: release if they raised the version, or with `--untagged` if it has no tag.
     Push {
         /// The commit the branch was at before.
         #[arg(long)]
@@ -192,18 +192,18 @@ fn policy(root: &Path, untagged: &UntaggedArg) -> anyhow::Result<Policy> {
     }
     // Here the tag decides even while the version stays the same.
     ensure_all_tags(root)?;
-    let tags = git(root, &["tag", "--list", "v*"])?;
+    let tags = git(root, &["tag", "--no-column", "--list", "v*"])?;
     Ok(Policy::Untagged { newest: tags.lines().filter_map(|t| Version::parse(t.strip_prefix('v')?).ok()).max() })
 }
 
-/// The version at `before`, and whether the current one has its tag. Tags matter only to a version
-/// that changed, so they aren't needed for one that didn't.
+/// The version at `before`, and whether the current one has its tag. Without `--untagged`, which makes sure of the tags
+/// itself, they matter only to a version that changed.
 fn compare_with(root: &Path, before: &str, version: &Version) -> anyhow::Result<(Option<Version>, bool)> {
     let found = version_at(root, before)?;
     if let Ok(Some(same)) = &found
         && same == version
     {
-        // Only the reason mentions the tag here. A shallow clone may lack it, so don't call it missing there.
+        // Without `--untagged`, only the reason mentions the tag here. A shallow clone may lack it, so don't call it missing there.
         return Ok((found?, ensure_all_tags(root).is_err() || tag_exists(root, version)?));
     }
     ensure_all_tags(root)?;
@@ -241,7 +241,7 @@ fn ensure_all_tags(root: &Path) -> anyhow::Result<()> {
 
 fn tag_exists(root: &Path, version: &Version) -> anyhow::Result<bool> {
     let tag = format!("v{version}");
-    Ok(git(root, &["tag", "--list", &tag])?.lines().any(|l| l == tag))
+    Ok(git(root, &["tag", "--no-column", "--list", &tag])?.lines().any(|l| l == tag))
 }
 
 fn read(path: &Path) -> anyhow::Result<String> {

@@ -65,8 +65,13 @@ fn untagged_releases_what_no_push_raised() {
     git(&root, &["tag", "v1.1.0"]);
     assert_eq!(first(&push), (Some(0), "mode=skip why=the version is still 1.1.0".into()));
     assert_eq!(first(&pr).1.split(' ').next(), Some("mode=skip"));
-    // The push that lowers it fails, and so does every one after it.
-    set_version(&root, "1.0.5");
+    // The push that lowers it fails, and so does every one after it until it is above all that is out. As text, v1.9.0
+    // comes after v1.10.0, and with this setting git prints several tags to a line.
+    git(&root, &["config", "column.ui", "always"]);
+    git(&root, &["tag", "v1.9.0"]);
+    git(&root, &["tag", "v1.10.0"]);
+    set_version(&root, "1.9.4");
+    set_version(&root, "1.9.5");
     assert_eq!(first(&["push", "--untagged", "--before", "HEAD^"]), (Some(2), String::new()));
     assert_eq!(first(&push), (Some(2), String::new()));
     assert_eq!(first(&pr), (Some(2), String::new()));
