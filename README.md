@@ -90,6 +90,19 @@ A push needs every tag, or a version that is already out would look new. `releas
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge
 base's, or with `--untagged`; otherwise `fetch-depth: 2` is enough for `--base HEAD^1`.
 
+## Library
+
+```toml
+release-plan = { version = "0.3", default-features = false }
+```
+
+`decide` takes the facts and returns the mode and the reason, and `manifest::version` reads a `Cargo.toml`'s text.
+Neither runs git nor reads files: gathering the facts is the caller's. Without the default features it needs only
+`semver` and `toml`. [The docs](https://docs.rs/release-plan) have an example.
+
+A manifest can be a stranger's: one over 1 MiB, with values nested more than 32 deep or with a version of more than 255
+bytes is an error, for the command too. The TOML parser alone can run out of stack on 2 KB, which ends the process.
+
 ## Limits
 
 - It decides and publishes nothing.

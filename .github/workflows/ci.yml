@@ -71,6 +71,37 @@ jobs:
             pull_request) target/ci/release-plan pr --branch "$BRANCH" --base HEAD^1 --build-path .github/workflows/release.yml ;;
             push) target/ci/release-plan push --before "$BEFORE" ;;
           esac
+      # The example in the docs, and the library as its users get it: without `cli`.
+      - if: ${{ !inputs.test }}
+        run: cargo test --doc --locked --no-default-features --profile ci
+      # A version that isn't released yet must say what it does to the library's users: on a release's pull request, and
+      # again before it is published. The step above fetched the tags.
+      - name: Find the release to compare the library with
+        id: api
+        if: ${{ !inputs.test && contains(fromJSON('["pull_request", "push"]'), github.event_name) }}
+        run: |
+          set -euo pipefail
+          tag=$(target/ci/release-plan manual | sed -n 's/^tag=//p')
+          found=$(git tag --list "$tag")
+          if [[ -n "$found" ]]; then
+            echo "$tag is released: nothing to compare"
+            exit 0
+          fi
+          latest=$(git describe --tags --abbrev=0 --match 'v[0-9]*')
+          library=$(git ls-tree "$latest" src/lib.rs)
+          if [[ -z "$library" ]]; then
+            echo "::notice::$latest has no library: nothing to compare $tag with"
+            exit 0
+          fi
+          echo "baseline=$latest" >>"$GITHUB_OUTPUT"
+      - if: steps.api.outputs.baseline
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-semver-checks@0.51.0
+      - if: steps.api.outputs.baseline
+        run: cargo semver-checks --baseline-rev "$BASELINE"
+        env:
+          BASELINE: ${{ steps.api.outputs.baseline }}
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

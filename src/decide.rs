@@ -2,12 +2,13 @@
 
 use std::fmt;
 
-use anyhow::{Context, ensure};
 use semver::Version;
 
+use crate::{Error, changelog};
+
 /// Which versions a push to the main branch releases.
-#[derive(Debug)]
-pub(crate) enum Policy {
+#[derive(Clone, Debug)]
+pub enum Policy {
     /// One that the push raised.
     Raised,
     /// Any without a tag.
@@ -17,20 +18,26 @@ pub(crate) enum Policy {
     },
 }
 
-#[derive(Debug)]
-pub(crate) enum Event {
+/// What happened, with the facts that decide it.
+#[derive(Clone, Debug)]
+pub enum Event {
     /// Somebody started the workflow by hand.
     Manual,
+    /// A tag was pushed.
     Tag {
+        /// Its name, such as `v1.2.0`.
         name: String,
     },
+    /// Commits were pushed to the main branch.
     Push {
         /// The version before the push, if there was one.
         before: Option<Version>,
-        /// Whether the current version already has its tag.
-        tagged: bool,
+        /// Whether the current version already has its tag; `None` when that isn't known.
+        tagged: Option<bool>,
+        /// Which versions such a push releases.
         policy: Policy,
     },
+    /// A pull request into the main branch.
     PullRequest {
         /// Its branch is a release branch.
         release: bool,
@@ -38,15 +45,16 @@ pub(crate) enum Event {
         build_change: Option<String>,
         /// The version where it branched from the base, if there was one.
         before: Option<Version>,
-        /// Whether the current version already has its tag. Also true when the version stays the same in
-        /// a shallow clone, which may lack the tag: there it only adds to the reason.
-        tagged: bool,
+        /// Whether the current version already has its tag; `None` when that isn't known.
+        tagged: Option<bool>,
+        /// Which versions a push to the main branch releases.
         policy: Policy,
     },
 }
 
+/// What to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
+pub enum Mode {
     /// Build and publish.
     Release,
     /// Build, publish nothing.
@@ -55,41 +63,65 @@ pub(crate) enum Mode {
     Skip,
 }
 
-/// What was found in the changelog the caller named.
-#[derive(Debug)]
-pub(crate) struct Changelog {
-    pub(crate) name: String,
-    pub(crate) has_entry: bool,
+/// `release`, `dry-run` or `skip`.
+impl fmt::Display for Mode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Mode::Release => "release",
+            Mode::DryRun => "dry-run",
+            Mode::Skip => "skip",
+        })
+    }
 }
 
-#[derive(Debug)]
-pub(crate) struct Decision {
-    mode: Mode,
-    why: String,
-    version: Version,
+/// The changelog that has to cover a release.
+#[derive(Clone, Copy, Debug)]
+pub struct Changelog<'a> {
+    /// What to call it in an error, such as its path.
+    pub name: &'a str,
+    /// Its contents.
+    pub text: &'a str,
+    /// The package's name, which may come before the version in a heading.
+    pub package: Option<&'a str>,
+}
+
+/// The answer, and why. Displayed, it is `key=value` lines, ready for `$GITHUB_OUTPUT`.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Decision {
+    /// What to do.
+    pub mode: Mode,
+    /// The reason, for people. It can hold a path from the event as it is, line breaks too; displayed, it is one line.
+    pub why: String,
+    /// The version it is about.
+    pub version: Version,
 }
 
 /// Said of a version that stays the same.
-fn unreleased(version: &Version, tagged: bool) -> String {
-    if tagged { String::new() } else { format!(", and there is no v{version} tag here") }
+fn unreleased(version: &Version, tagged: Option<bool>) -> String {
+    if tagged == Some(false) { format!(", and there is no v{version} tag here") } else { String::new() }
 }
 
 /// What a push to the main branch decides; a pull request asks what its merge would.
-fn push(version: &Version, before: Option<&Version>, tagged: bool, policy: &Policy) -> anyhow::Result<(Mode, String)> {
+fn push(version: &Version, before: Option<&Version>, tagged: Option<bool>, policy: &Policy) -> Result<(Mode, String), Error> {
     let same = before == Some(version);
-    if same && (tagged || matches!(policy, Policy::Raised)) {
+    if same && (tagged == Some(true) || matches!(policy, Policy::Raised)) {
         // A release that failed partway is finished by its own run, not by the next push.
         return Ok((Mode::Skip, format!("the version is still {version}{}", unreleased(version, tagged))));
     }
-    if tagged {
+    if tagged.ok_or_else(|| Error(format!("can't decide without knowing whether v{version} has a tag")))? {
         return Ok((Mode::Skip, format!("v{version} already exists")));
     }
-    if let Some(before) = before {
-        ensure!(before <= version, "the version went down, {before} to {version}");
+    if let Some(before) = before
+        && before > version
+    {
+        return Err(Error(format!("the version went down, {before} to {version}")));
     }
     // The push that lowered the version failed. The ones after it see no change, or a raise from there.
-    if let Policy::Untagged { newest: Some(newest) } = policy {
-        ensure!(newest < version, "{version} has no tag, but v{newest} is already out");
+    if let Policy::Untagged { newest: Some(newest) } = policy
+        && newest >= version
+    {
+        return Err(Error(format!("{version} has no tag, but v{newest} is already out")));
     }
     let why = match before {
         _ if same => format!("{version} has no tag yet"),
@@ -99,15 +131,26 @@ fn push(version: &Version, before: Option<&Version>, tagged: bool, policy: &Poli
     Ok((Mode::Release, why))
 }
 
-pub(crate) fn decide(version: &Version, event: &Event, changelog: Option<&Changelog>) -> anyhow::Result<Decision> {
+/// Decides what `event` releases when the manifest has `version`.
+///
+/// With a `changelog`, a release and a pull request that would release need an entry in it for the version.
+///
+/// # Errors
+///
+/// When the facts contradict each other or a needed one is missing: a tag that isn't the version, a version that went
+/// down, no entry in the changelog.
+pub fn decide(version: &Version, event: &Event, changelog: Option<&Changelog<'_>>) -> Result<Decision, Error> {
     // Whether a release, now or once merged, needs its changelog entry.
     let mut releases = false;
     let (mode, why) = match event {
         // Publishing takes a tag or a push to main, never a button.
         Event::Manual => (Mode::DryRun, "started by hand".into()),
         Event::Tag { name } => {
-            let tag = name.strip_prefix('v').and_then(|v| Version::parse(v).ok()).with_context(|| format!("tag `{name}` isn't vX.Y.Z"))?;
-            ensure!(tag == *version, "tag {name} doesn't match the version, {version}");
+            let tag = name.strip_prefix('v').and_then(|v| Version::parse(v).ok());
+            let tag = tag.ok_or_else(|| Error(format!("tag `{name}` isn't vX.Y.Z")))?;
+            if tag != *version {
+                return Err(Error(format!("tag {name} doesn't match the version, {version}")));
+            }
             releases = true;
             (Mode::Release, format!("tag {name} was pushed"))
         }
@@ -133,21 +176,16 @@ pub(crate) fn decide(version: &Version, event: &Event, changelog: Option<&Change
     // A release can't be fixed forward, and a pull request that releases is the last place to say so before main.
     if let Some(c) = changelog
         && releases
+        && !changelog::has_entry(c.text, version, c.package)
     {
-        ensure!(c.has_entry, "{} has no entry for {version}", c.name);
+        return Err(Error(format!("{} has no entry for {version}", c.name)));
     }
     Ok(Decision { mode, why, version: version.clone() })
 }
 
-/// `key=value` lines, ready for `$GITHUB_OUTPUT`.
 impl fmt::Display for Decision {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mode = match self.mode {
-            Mode::Release => "release",
-            Mode::DryRun => "dry-run",
-            Mode::Skip => "skip",
-        };
-        writeln!(f, "mode={mode}")?;
+        writeln!(f, "mode={}", self.mode)?;
         writeln!(f, "why={}", self.why.replace(['\r', '\n'], " "))?;
         writeln!(f, "version={}", self.version)?;
         writeln!(f, "tag=v{}", self.version)?;
@@ -164,7 +202,7 @@ mod tests {
     }
 
     fn push(before: Option<&str>, tagged: bool) -> Event {
-        Event::Push { before: before.map(v), tagged, policy: Policy::Raised }
+        Event::Push { before: before.map(v), tagged: Some(tagged), policy: Policy::Raised }
     }
 
     /// The same event where any version without a tag is released, and `newest` is the highest with one.
@@ -181,7 +219,13 @@ mod tests {
 
     /// A pull request whose base had version `before`.
     fn pr(release: bool, path: Option<&str>, before: Option<&str>, tagged: bool) -> Event {
-        Event::PullRequest { release, build_change: path.map(Into::into), before: before.map(v), tagged, policy: Policy::Raised }
+        Event::PullRequest {
+            release,
+            build_change: path.map(Into::into),
+            before: before.map(v),
+            tagged: Some(tagged),
+            policy: Policy::Raised,
+        }
     }
 
     fn mode(version: &str, event: Event) -> Option<Mode> {
@@ -190,7 +234,8 @@ mod tests {
 
     /// The mode when the changelog does or doesn't have an entry for the version.
     fn with_changelog(version: &str, event: &Event, has_entry: bool) -> Option<Mode> {
-        let changelog = Changelog { name: "CHANGELOG.md".into(), has_entry };
+        let text = if has_entry { format!("## {version}\n- Something\n") } else { String::new() };
+        let changelog = Changelog { name: "CHANGELOG.md", text: &text, package: None };
         decide(&v(version), event, Some(&changelog)).ok().map(|d| d.mode)
     }
 
@@ -319,6 +364,27 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_tag_is_an_error_unless_it_only_adds_to_the_reason() {
+        let facts = |before, policy| {
+            let before = Some(v(before));
+            [
+                Event::Push { before: before.clone(), tagged: None, policy: Policy::clone(&policy) },
+                Event::PullRequest { release: false, build_change: None, before, tagged: None, policy },
+            ]
+        };
+        for event in facts("1.0.0", Policy::Raised) {
+            let decision = decide(&v("1.0.0"), &event, None).unwrap();
+            assert_eq!(decision.mode, Mode::Skip);
+            assert!(!decision.why.contains("tag"), "{}", decision.why);
+        }
+        let untagged = || Policy::Untagged { newest: None };
+        for event in [facts("0.9.0", Policy::Raised), facts("0.9.0", untagged()), facts("1.0.0", untagged())].into_iter().flatten() {
+            let err = decide(&v("1.0.0"), &event, None).unwrap_err();
+            assert_eq!(err.to_string(), "can't decide without knowing whether v1.0.0 has a tag", "{event:?}");
+        }
+    }
+
+    #[test]
     fn a_file_name_cannot_add_an_output_line() {
         let event = pr(false, Some("ci/a\nmode=release"), Some("1.0.0"), false);
         let text = decide(&v("1.0.0"), &event, None).unwrap().to_string();
@@ -364,13 +430,13 @@ mod tests {
 
     #[test]
     fn the_changelog_error_names_the_file_and_the_version_and_comes_last() {
-        let changelog = Changelog { name: "docs/CHANGELOG.md".into(), has_entry: false };
+        let changelog = Changelog { name: "docs/CHANGELOG.md", text: "", package: None };
         let tag = |name: &str| Event::Tag { name: name.into() };
         let err = decide(&v("1.1.0"), &tag("v1.1.0"), Some(&changelog)).unwrap_err();
         assert_eq!(err.to_string(), "docs/CHANGELOG.md has no entry for 1.1.0");
         let err = decide(&v("1.1.0"), &tag("v1.2.0"), Some(&changelog)).unwrap_err();
         assert!(err.to_string().contains("doesn't match the version"), "{err}");
-        let down = Event::Push { before: Some(v("1.2.0")), tagged: false, policy: Policy::Raised };
+        let down = Event::Push { before: Some(v("1.2.0")), tagged: Some(false), policy: Policy::Raised };
         let err = decide(&v("1.1.0"), &down, Some(&changelog)).unwrap_err();
         assert!(err.to_string().contains("went down"), "{err}");
     }

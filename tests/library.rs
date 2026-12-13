@@ -1,0 +1,41 @@
+//! The public API, used as another crate would: nothing here runs the command.
+
+use std::error::Error;
+
+use release_plan::{Changelog, Event, Mode, Policy, Version, decide, manifest};
+
+type Outcome = Result<(), Box<dyn Error + Send + Sync>>;
+
+#[test]
+fn a_pull_request_is_decided_from_facts_alone() -> Outcome {
+    let now = manifest::version("[workspace.package]\nversion = '0.2.0'")?;
+    let pr = |before: &str, tagged, policy| -> Result<Event, Box<dyn Error + Send + Sync>> {
+        Ok(Event::PullRequest { release: false, build_change: None, before: manifest::find_version(before)?, tagged, policy })
+    };
+    let raised = pr("[package]\nversion = '0.1.0'", Some(false), Policy::Raised)?;
+    let decision = decide(&now, &raised, None)?;
+    assert_eq!((decision.mode, decision.mode.to_string().as_str()), (Mode::DryRun, "dry-run"));
+    assert_eq!(decision.why, "merging this releases: the version went from 0.1.0 to 0.2.0");
+    assert_eq!(decision.version, Version::new(0, 2, 0));
+
+    let changelog = |text| Changelog { name: "CHANGES", text, package: Some("app") };
+    assert!(decide(&now, &raised, Some(&changelog("# app 0.2.0\n- New"))).is_ok());
+    assert_eq!(decide(&now, &raised, Some(&changelog(""))).unwrap_err().to_string(), "CHANGES has no entry for 0.2.0");
+
+    let same = "[package]\nversion = '0.2.0'";
+    assert_eq!(decide(&now, &pr(same, None, Policy::Raised)?, None)?.mode, Mode::Skip);
+    let newest = Some(Version::new(0, 1, 0));
+    assert_eq!(decide(&now, &pr(same, Some(false), Policy::Untagged { newest })?, None)?.mode, Mode::DryRun);
+    Ok(())
+}
+
+#[test]
+fn a_manifest_is_read_from_text() -> Outcome {
+    let text = "[package]\nname = 'app'\nversion = '1.0.0'\n[workspace.dependencies]\na = { path = 'a', version = '=1.0.0' }";
+    assert_eq!(manifest::version(text)?, Version::new(1, 0, 0));
+    assert_eq!(manifest::name(text)?.as_deref(), Some("app"));
+    assert_eq!(manifest::pins(text)?, [("a".to_owned(), "=1.0.0".to_owned())]);
+    assert_eq!(manifest::find_version("")?, None);
+    assert_eq!(manifest::version("").unwrap_err().to_string(), "no version in [workspace.package] or [package]");
+    Ok(())
+}
