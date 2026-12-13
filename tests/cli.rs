@@ -40,7 +40,20 @@ fn a_push_is_decided_from_the_history_and_the_tags() {
     git(&root, &["tag", "v1.1.0"]);
     assert!(release_plan(&root, &["push", "--before", "HEAD^"]).1.starts_with("mode=skip\n"));
     assert!(release_plan(&root, &["push", "--before", &"0".repeat(40)]).1.starts_with("mode=skip\n"));
-    assert_eq!(release_plan(&root, &["push", "--before", "no-such-commit"]), (Some(2), String::new()));
+    for missing in ["no-such-commit", ""] {
+        assert_eq!(release_plan(&root, &["push", "--before", missing]), (Some(2), String::new()), "{missing:?}");
+    }
+}
+
+#[test]
+fn the_root_can_be_below_the_top_of_the_repository() {
+    let top = repo("below");
+    let root = top.join("tool");
+    std::fs::create_dir(&root).expect("mkdir");
+    set_version(&root, "0.1.0");
+    set_version(&root, "0.2.0");
+    let (code, out) = release_plan(&root, &["push", "--before", "HEAD^"]);
+    assert_eq!((code, out.lines().nth(1)), (Some(0), Some("why=the version went from 0.1.0 to 0.2.0")));
 }
 
 #[test]
@@ -66,6 +79,27 @@ fn a_pull_request_rehearses_only_release_changes() {
     assert_eq!(mode("release/1.1.0", "ci/"), "mode=dry-run");
     assert_eq!(mode("fix", "Cargo.toml"), "mode=dry-run");
     assert_eq!(mode("fix", "ci/"), "mode=skip");
+    assert_eq!(mode("release-notes", "ci/"), "mode=skip", "the prefix ends in a slash");
+}
+
+#[test]
+fn a_build_path_is_a_whole_file_or_a_directory() {
+    let root = repo("build-path");
+    std::fs::create_dir(root.join("ci")).expect("mkdir");
+    std::fs::write(root.join("ci/Dockerfile"), "FROM scratch\n").expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "build"]);
+    let mode = |path: &str| {
+        let (code, out) = release_plan(&root, &["pr", "--branch", "fix", "--base", "HEAD^", "--build-path", path]);
+        assert_eq!(code, Some(0));
+        out.lines().next().unwrap_or_default().to_owned()
+    };
+    for (path, want) in [("ci/", "dry-run"), ("ci/Dockerfile", "dry-run"), ("ci/Docker", "skip"), ("ci", "skip")] {
+        assert_eq!(mode(path), format!("mode={want}"), "{path}");
+    }
+    git(&root, &["mv", "ci/Dockerfile", "Dockerfile"]);
+    git(&root, &["commit", "-qm", "move"]);
+    assert_eq!(mode("ci/"), "mode=dry-run", "a file moved out of a build path changes it");
 }
 
 #[test]
