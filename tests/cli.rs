@@ -150,6 +150,28 @@ fn a_pull_request_rehearses_only_release_changes() {
     assert_eq!(mode("fix", "Cargo.toml"), "mode=dry-run");
     assert_eq!(mode("fix", "ci/"), "mode=skip");
     assert_eq!(mode("release-notes", "ci/"), "mode=skip", "the prefix ends in a slash");
+    // 1.1.0 was never released, and some workflows would release it on the merge.
+    let why = |root: &Path, branch: &str, path: &str| {
+        let out = release_plan(root, &["pr", "--branch", branch, "--base", "HEAD^", "--build-path", path]).1;
+        out.lines().nth(1).unwrap_or_default().to_owned()
+    };
+    let plain = [
+        ("fix", "ci/", "why=the pull request doesn't touch the release build"),
+        ("fix", "Cargo.toml", "why=Cargo.toml changes how releases are built"),
+        ("release/1.1.0", "ci/", "why=a release pull request"),
+    ];
+    for (branch, path, want) in plain {
+        assert_eq!(why(&root, branch, path), format!("{want}, and there is no v1.1.0 tag here"));
+    }
+    // A shallow clone may just lack the tag, so nothing is said there.
+    let shallow = root.with_file_name("pr-unreleased-shallow");
+    let _ = std::fs::remove_dir_all(&shallow);
+    git(&root, &["clone", "-q", "--depth=2", &format!("file://{}", root.display()), shallow.to_str().expect("UTF-8")]);
+    git(&root, &["tag", "v1.1.0"]);
+    for (branch, path, want) in plain {
+        assert_eq!(why(&shallow, branch, path), want, "shallow");
+        assert_eq!(why(&root, branch, path), want, "tagged");
+    }
 }
 
 #[test]
@@ -316,7 +338,11 @@ fn a_release_needs_the_changelog_to_have_its_entry() {
     assert_eq!(pr("fix", "HEAD^"), (Some(2), String::new()), "merging it would release");
     assert_eq!(
         pr("fix", "HEAD"),
-        (Some(0), "mode=skip\nwhy=the pull request doesn't touch the release build\nversion=1.1.0\ntag=v1.1.0\nprerelease=false\n".into())
+        (
+            Some(0),
+            "mode=skip\nwhy=the pull request doesn't touch the release build, and there is no v1.1.0 tag here\nversion=1.1.0\ntag=v1.1.0\nprerelease=false\n"
+                .into()
+        )
     );
 }
 
