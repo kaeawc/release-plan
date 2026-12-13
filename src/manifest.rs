@@ -36,6 +36,8 @@ mod tests {
         assert_eq!(version("[package]\nversion = '1.0.0'").unwrap().to_string(), "1.0.0");
         let root = "[workspace.package]\nversion = '2.0.0'\n[package]\nversion = { workspace = true }";
         assert_eq!(version(root).unwrap().to_string(), "2.0.0");
+        let both = "[workspace.package]\nversion = '2.0.0'\n[package]\nversion = '1.0.0'";
+        assert_eq!(version(both).unwrap().to_string(), "2.0.0");
         for bad in ["", "[package]\nname = 'a'", "[package]\nversion = '1.0'", "not toml"] {
             assert!(version(bad).is_err(), "{bad:?}");
         }
