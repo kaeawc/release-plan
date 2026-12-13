@@ -164,7 +164,7 @@ fn a_pull_request_rehearses_only_release_changes() {
         assert_eq!(why(&root, branch, path), format!("{want}, and there is no v1.1.0 tag here"));
     }
     // A shallow clone may just lack the tag, so nothing is said there.
-    let shallow = root.with_file_name("pr-shallow");
+    let shallow = root.with_file_name("pr-unreleased-shallow");
     let _ = std::fs::remove_dir_all(&shallow);
     git(&root, &["clone", "-q", "--depth=2", &format!("file://{}", root.display()), shallow.to_str().expect("UTF-8")]);
     git(&root, &["tag", "v1.1.0"]);
