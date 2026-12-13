@@ -47,6 +47,9 @@ In GitHub Actions, pass `--base HEAD^1`: `actions/checkout` checks out the pull 
 parent is the main it was merged into. Don't pass `github.event.pull_request.base.sha`. It can be older, and then what
 main gained since counts as the pull request's. If you check out the branch itself, pass `origin/main`.
 
+A `--build-path` is a whole file, or a directory when it ends in `/`. It starts at the top of the repository, like
+`.github/workflows/release.yml`, even when `--root` is below it.
+
 `tag`, `push` and `pr` take `--changelog <PATH>`, relative to `--root`. A `release`, or a pull request that would
 release or is on a release branch, then needs an entry for the version: a `## ` heading for exactly that version
 (`## [1.2.0] - 2026-12-12`, `## 1.2.0`, `## v1.2.0`; `1.2.0-rc.1` is another version, `## [Unreleased]` is none) with a
@@ -63,7 +66,7 @@ request, including before a version's first release.
 | --- | --- |
 | 0 | Decided, or the versions agree |
 | 1 | `check`: the versions disagree |
-| 2 | Can't decide: a tag that isn't the version, a version that went down, no merge base for `pr`, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare |
+| 2 | Can't decide: a tag that isn't the version, a version that went down, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge
