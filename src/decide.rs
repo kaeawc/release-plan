@@ -57,7 +57,11 @@ pub(crate) struct Decision {
 /// What a push to the main branch decides; a pull request asks what its merge would.
 fn push(version: &Version, before: Option<&Version>, tagged: bool) -> anyhow::Result<(Mode, String)> {
     Ok(match before {
-        Some(before) if before == version => (Mode::Skip, format!("the version is still {version}")),
+        Some(before) if before == version => {
+            // A release that failed partway is finished by its own run, not by the next push.
+            let unreleased = if tagged { String::new() } else { format!(", and there is no v{version} tag here") };
+            (Mode::Skip, format!("the version is still {version}{unreleased}"))
+        }
         _ if tagged => (Mode::Skip, format!("v{version} already exists")),
         Some(before) => {
             ensure!(before < version, "the version went down, {before} to {version}");

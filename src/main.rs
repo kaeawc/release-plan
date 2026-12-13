@@ -180,7 +180,8 @@ fn compare_with(root: &Path, before: &str, version: &Version) -> anyhow::Result<
     if let Ok(Some(same)) = &found
         && same == version
     {
-        return Ok((found?, false));
+        // A shallow clone may lack the tag. Only a pull request gets here from one, and it doesn't name the tag.
+        return Ok((found?, tag_exists(root, version)?));
     }
     ensure_all_tags(root)?;
     let tagged = tag_exists(root, version)?;

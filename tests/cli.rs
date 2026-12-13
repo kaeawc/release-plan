@@ -36,8 +36,13 @@ fn a_push_is_decided_from_the_history_and_the_tags() {
     let root = repo("push");
     let want = "mode=release\nwhy=the version went from 1.0.0 to 1.1.0\nversion=1.1.0\ntag=v1.1.0\nprerelease=false\n";
     assert_eq!(release_plan(&root, &["push", "--before", "HEAD^"]), (Some(0), want.into()));
+    // 1.1.0 was never released: the next push doesn't retry it, and says so.
+    let unreleased = "why=the version is still 1.1.0, and there is no v1.1.0 tag here";
+    let why = || release_plan(&root, &["push", "--before", "HEAD"]).1.lines().nth(1).map(str::to_owned);
     assert!(release_plan(&root, &["push", "--before", "HEAD"]).1.starts_with("mode=skip\n"));
+    assert_eq!(why().as_deref(), Some(unreleased));
     git(&root, &["tag", "v1.1.0"]);
+    assert_eq!(why().as_deref(), Some("why=the version is still 1.1.0"));
     assert!(release_plan(&root, &["push", "--before", "HEAD^"]).1.starts_with("mode=skip\n"));
     assert!(release_plan(&root, &["push", "--before", &"0".repeat(40)]).1.starts_with("mode=skip\n"));
     for missing in ["no-such-commit", ""] {
