@@ -233,11 +233,22 @@ fn versions_that_disagree_fail_the_check() {
     let root = repo("check");
     std::fs::create_dir(root.join("desktop")).expect("mkdir");
     std::fs::write(root.join("desktop/Cargo.toml"), "[package]\nversion = \"1.0.0\"\n").expect("write");
-    assert_eq!(release_plan(&root, &["check"]), (Some(0), String::new()));
+    assert_eq!(release_plan(&root, &["check"]), (Some(2), String::new()), "nothing to compare");
     let (code, out) = release_plan(&root, &["check", "desktop/Cargo.toml"]);
     assert_eq!((code, out.as_str()), (Some(1), "desktop/Cargo.toml has version 1.0.0, not 1.1.0\n"));
     assert_eq!(release_plan(&root, &["tag", "v1.0.0"]).0, Some(2));
     assert_eq!(release_plan(&root, &["check", "missing/Cargo.toml"]).0, Some(2));
+    std::fs::write(root.join("desktop/Cargo.toml"), "[package]\nversion = \"1.1.0\"\n").expect("write");
+    assert_eq!(release_plan(&root, &["check", "desktop/Cargo.toml"]), (Some(0), String::new()));
+    let pinned = |pin: &str| {
+        let text =
+            format!("[workspace.package]\nversion = \"1.1.0\"\n[workspace.dependencies]\na = {{ path = \"a\", version = \"{pin}\" }}\n");
+        std::fs::write(root.join("Cargo.toml"), text).expect("write");
+        release_plan(&root, &["check"])
+    };
+    assert_eq!(pinned("=1.1.0"), (Some(0), String::new()));
+    assert_eq!(pinned("1.1.0"), (Some(0), String::new()));
+    assert_eq!(pinned("=1.0.0"), (Some(1), "Cargo.toml pins a to =1.0.0, not 1.1.0\n".into()));
 }
 
 #[test]
