@@ -5,6 +5,18 @@ use std::fmt;
 use anyhow::{Context, ensure};
 use semver::Version;
 
+/// Which versions a push to the main branch releases.
+#[derive(Debug)]
+pub(crate) enum Policy {
+    /// One that the push raised.
+    Raised,
+    /// Any without a tag.
+    Untagged {
+        /// The highest version with a tag, if there is one.
+        newest: Option<Version>,
+    },
+}
+
 #[derive(Debug)]
 pub(crate) enum Event {
     /// Somebody started the workflow by hand.
@@ -17,6 +29,7 @@ pub(crate) enum Event {
         before: Option<Version>,
         /// Whether the current version already has its tag.
         tagged: bool,
+        policy: Policy,
     },
     PullRequest {
         /// Its branch is a release branch.
@@ -28,6 +41,7 @@ pub(crate) enum Event {
         /// Whether the current version already has its tag. Also true when the version stays the same in
         /// a shallow clone, which may lack the tag: there it only adds to the reason.
         tagged: bool,
+        policy: Policy,
     },
 }
 
@@ -61,19 +75,28 @@ fn unreleased(version: &Version, tagged: bool) -> String {
 }
 
 /// What a push to the main branch decides; a pull request asks what its merge would.
-fn push(version: &Version, before: Option<&Version>, tagged: bool) -> anyhow::Result<(Mode, String)> {
-    Ok(match before {
-        Some(before) if before == version => {
-            // A release that failed partway is finished by its own run, not by the next push.
-            (Mode::Skip, format!("the version is still {version}{}", unreleased(version, tagged)))
-        }
-        _ if tagged => (Mode::Skip, format!("v{version} already exists")),
-        Some(before) => {
-            ensure!(before < version, "the version went down, {before} to {version}");
-            (Mode::Release, format!("the version went from {before} to {version}"))
-        }
-        None => (Mode::Release, format!("{version} is the first version")),
-    })
+fn push(version: &Version, before: Option<&Version>, tagged: bool, policy: &Policy) -> anyhow::Result<(Mode, String)> {
+    let same = before == Some(version);
+    if same && (tagged || matches!(policy, Policy::Raised)) {
+        // A release that failed partway is finished by its own run, not by the next push.
+        return Ok((Mode::Skip, format!("the version is still {version}{}", unreleased(version, tagged))));
+    }
+    if tagged {
+        return Ok((Mode::Skip, format!("v{version} already exists")));
+    }
+    if let Some(before) = before {
+        ensure!(before <= version, "the version went down, {before} to {version}");
+    }
+    // The push that lowered the version failed. The ones after it see no change, or a raise from there.
+    if let Policy::Untagged { newest: Some(newest) } = policy {
+        ensure!(newest < version, "{version} has no tag, but v{newest} is already out");
+    }
+    let why = match before {
+        _ if same => format!("{version} has no tag yet"),
+        Some(before) => format!("the version went from {before} to {version}"),
+        None => format!("{version} is the first version"),
+    };
+    Ok((Mode::Release, why))
 }
 
 pub(crate) fn decide(version: &Version, event: &Event, changelog: Option<&Changelog>) -> anyhow::Result<Decision> {
@@ -88,13 +111,13 @@ pub(crate) fn decide(version: &Version, event: &Event, changelog: Option<&Change
             releases = true;
             (Mode::Release, format!("tag {name} was pushed"))
         }
-        Event::Push { before, tagged } => {
-            let decided = push(version, before.as_ref(), *tagged)?;
+        Event::Push { before, tagged, policy } => {
+            let decided = push(version, before.as_ref(), *tagged, policy)?;
             releases = decided.0 == Mode::Release;
             decided
         }
-        Event::PullRequest { release, build_change, before, tagged } => {
-            let (merged, why) = push(version, before.as_ref(), *tagged)?;
+        Event::PullRequest { release, build_change, before, tagged, policy } => {
+            let (merged, why) = push(version, before.as_ref(), *tagged, policy)?;
             releases = merged == Mode::Release || *release;
             // Past the first arm, a version without a tag is the same as before. A workflow that
             // releases any version without one would release it on the merge.
@@ -141,12 +164,24 @@ mod tests {
     }
 
     fn push(before: Option<&str>, tagged: bool) -> Event {
-        Event::Push { before: before.map(v), tagged }
+        Event::Push { before: before.map(v), tagged, policy: Policy::Raised }
+    }
+
+    /// The same event where any version without a tag is released, and `newest` is the highest with one.
+    fn untagged(event: Event, newest: Option<&str>) -> Event {
+        let policy = Policy::Untagged { newest: newest.map(v) };
+        match event {
+            Event::Push { before, tagged, .. } => Event::Push { before, tagged, policy },
+            Event::PullRequest { release, build_change, before, tagged, .. } => {
+                Event::PullRequest { release, build_change, before, tagged, policy }
+            }
+            other => other,
+        }
     }
 
     /// A pull request whose base had version `before`.
     fn pr(release: bool, path: Option<&str>, before: Option<&str>, tagged: bool) -> Event {
-        Event::PullRequest { release, build_change: path.map(Into::into), before: before.map(v), tagged }
+        Event::PullRequest { release, build_change: path.map(Into::into), before: before.map(v), tagged, policy: Policy::Raised }
     }
 
     fn mode(version: &str, event: Event) -> Option<Mode> {
@@ -192,6 +227,63 @@ mod tests {
         assert_eq!(mode("1.0.0", push(None, true)), Some(Mode::Skip));
         assert_eq!(mode("1.0.0", push(Some("1.1.0"), false)), None, "going down is a mistake");
         assert_eq!(mode("1.0.0", push(Some("1.1.0"), true)), Some(Mode::Skip), "a revert to a released version");
+    }
+
+    #[test]
+    fn untagged_releases_a_version_that_stayed_the_same_until_it_has_a_tag() {
+        let still = |tagged, newest| untagged(push(Some("1.1.0"), tagged), newest);
+        assert_eq!(mode("1.1.0", still(false, Some("1.0.0"))), Some(Mode::Release));
+        assert_eq!(mode("1.1.0", still(false, Some("1.1.0-rc.1"))), Some(Mode::Release));
+        assert_eq!(mode("1.1.0", still(false, None)), Some(Mode::Release), "nothing was ever released");
+        assert_eq!(mode("1.1.0", still(true, Some("1.1.0"))), Some(Mode::Skip));
+        assert_eq!(mode("1.1.0", still(true, Some("2.0.0"))), Some(Mode::Skip));
+        assert_eq!(mode("1.1.0", still(false, Some("1.2.0"))), None, "an earlier push lowered it");
+        let why = |newest| decide(&v("1.1.0"), &still(false, newest), None).map(|d| d.why).map_err(|e| e.to_string());
+        assert_eq!(why(Some("1.0.0")), Ok("1.1.0 has no tag yet".into()));
+        assert_eq!(why(Some("1.2.0")), Err("1.1.0 has no tag, but v1.2.0 is already out".into()));
+    }
+
+    #[test]
+    fn untagged_changes_nothing_for_a_version_that_changed() {
+        for (before, tagged) in
+            [(Some("1.0.0"), false), (Some("1.0.0"), true), (Some("1.2.0"), false), (Some("1.2.0"), true), (None, false), (None, true)]
+        {
+            let want = mode("1.1.0", push(before, tagged));
+            assert_eq!(mode("1.1.0", untagged(push(before, tagged), Some("1.0.0"))), want, "{before:?} {tagged}");
+        }
+    }
+
+    #[test]
+    fn untagged_never_goes_below_a_version_that_is_out() {
+        // A push lowered 1.2.0 to 1.0.0 and failed. This one raises that, or the manifest had no version in between.
+        for before in [Some("1.0.0"), None] {
+            for (newest, want) in
+                [("1.2.0", None), ("1.1.1-rc.1", None), ("1.1.0-rc.1", Some(Mode::Release)), ("1.0.9", Some(Mode::Release))]
+            {
+                assert_eq!(mode("1.1.0", untagged(push(before, false), Some(newest))), want, "{before:?} {newest}");
+                let merge = untagged(pr(false, None, before, false), Some(newest));
+                assert_eq!(mode("1.1.0", merge), want.map(|_| Mode::DryRun), "{before:?} {newest}");
+            }
+            assert_eq!(mode("1.1.0", untagged(push(before, true), Some("1.2.0"))), Some(Mode::Skip), "{before:?}");
+        }
+    }
+
+    #[test]
+    fn untagged_asks_the_same_of_a_merge() {
+        let still = |release, path, tagged, newest| untagged(pr(release, path, Some("1.1.0"), tagged), newest);
+        for (release, path) in [(false, None), (true, None), (false, Some("ci/"))] {
+            let why = decide(&v("1.1.0"), &still(release, path, false, Some("1.0.0")), None).unwrap().why;
+            assert_eq!(why, "merging this releases: 1.1.0 has no tag yet");
+            assert_eq!(mode("1.1.0", still(release, path, false, Some("1.0.0"))), Some(Mode::DryRun));
+            assert_eq!(mode("1.1.0", still(release, path, false, Some("1.2.0"))), None);
+        }
+        assert_eq!(mode("1.1.0", still(false, None, true, Some("1.1.0"))), Some(Mode::Skip));
+        // Either way it releases, so it needs its entry.
+        for (event, want) in [(still(false, None, false, None), Mode::DryRun), (untagged(push(Some("1.1.0"), false), None), Mode::Release)]
+        {
+            assert_eq!(with_changelog("1.1.0", &event, true), Some(want));
+            assert_eq!(with_changelog("1.1.0", &event, false), None, "{event:?}");
+        }
     }
 
     #[test]
@@ -278,7 +370,7 @@ mod tests {
         assert_eq!(err.to_string(), "docs/CHANGELOG.md has no entry for 1.1.0");
         let err = decide(&v("1.1.0"), &tag("v1.2.0"), Some(&changelog)).unwrap_err();
         assert!(err.to_string().contains("doesn't match the version"), "{err}");
-        let down = Event::Push { before: Some(v("1.2.0")), tagged: false };
+        let down = Event::Push { before: Some(v("1.2.0")), tagged: false, policy: Policy::Raised };
         let err = decide(&v("1.1.0"), &down, Some(&changelog)).unwrap_err();
         assert!(err.to_string().contains("went down"), "{err}");
     }

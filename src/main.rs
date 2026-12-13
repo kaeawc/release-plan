@@ -11,7 +11,7 @@ use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 use semver::Version;
 
-use decide::{Changelog, Event, decide};
+use decide::{Changelog, Event, Policy, decide};
 
 #[derive(Parser)]
 #[command(
@@ -36,11 +36,13 @@ enum Cmd {
         #[command(flatten)]
         changelog: ChangelogArg,
     },
-    /// Commits were pushed to the main branch: release if they changed the version.
+    /// Commits were pushed to the main branch: release if they raised the version, or with `--untagged` if it has no tag.
     Push {
         /// The commit the branch was at before.
         #[arg(long)]
         before: String,
+        #[command(flatten)]
+        untagged: UntaggedArg,
         #[command(flatten)]
         changelog: ChangelogArg,
     },
@@ -60,12 +62,21 @@ enum Cmd {
         #[arg(long, default_value = "release/")]
         release_prefix: String,
         #[command(flatten)]
+        untagged: UntaggedArg,
+        #[command(flatten)]
         changelog: ChangelogArg,
     },
     /// The workflow was started by hand: rehearse, whatever the version and the tags are.
     Manual,
     /// Check that the versions the workspace pins its own crates to, and those of these other manifests, are its own.
     Check { manifests: Vec<PathBuf> },
+}
+
+#[derive(clap::Args)]
+struct UntaggedArg {
+    /// A push releases any version without a tag, not only one that it raised. Needs every tag.
+    #[arg(long = "untagged")]
+    on: bool,
 }
 
 #[derive(clap::Args)]
@@ -93,12 +104,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Check { manifests } => return check(root, &version, &text, &manifests),
         Cmd::Manual => (Event::Manual, ChangelogArg { path: None }),
         Cmd::Tag { name, changelog } => (Event::Tag { name }, changelog),
-        Cmd::Push { before, changelog } => {
+        Cmd::Push { before, untagged, changelog } => {
             ensure_all_tags(root)?;
+            let policy = policy(root, &untagged)?;
             let (before, tagged) = compare_with(root, &before, &version)?;
-            (Event::Push { before, tagged }, changelog)
+            (Event::Push { before, tagged, policy }, changelog)
         }
-        Cmd::Pr { branch, base, build_paths, release_prefix, changelog } => {
+        Cmd::Pr { branch, base, build_paths, release_prefix, untagged, changelog } => {
+            let policy = policy(root, &untagged)?;
             // Not the base's tip: a branch that fell behind would look as if it undid what the base gained.
             let fork = git(root, &["merge-base", "--end-of-options", &base, "HEAD"])
                 .with_context(|| format!("can't find the merge base of `{base}` and HEAD"))?;
@@ -118,7 +131,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 "--build-path matches nothing in HEAD or `{base}`: {} (a directory ends in `/`)",
                 unknown.join(", ")
             );
-            (Event::PullRequest { release: branch.starts_with(&release_prefix), build_change, before, tagged }, changelog)
+            (Event::PullRequest { release: branch.starts_with(&release_prefix), build_change, before, tagged, policy }, changelog)
         }
     };
     // Read whatever the event decides, so a file that can't be read is never hidden by a skip.
@@ -173,14 +186,24 @@ fn check(root: &Path, version: &Version, text: &str, manifests: &[PathBuf]) -> a
     Ok(if problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
-/// The version at `before`, and whether the current one has its tag. Tags matter only to a version
-/// that changed, so they aren't needed for one that didn't.
+fn policy(root: &Path, untagged: &UntaggedArg) -> anyhow::Result<Policy> {
+    if !untagged.on {
+        return Ok(Policy::Raised);
+    }
+    // Here the tag decides even while the version stays the same.
+    ensure_all_tags(root)?;
+    let tags = git(root, &["tag", "--no-column", "--list", "v*"])?;
+    Ok(Policy::Untagged { newest: tags.lines().filter_map(|t| Version::parse(t.strip_prefix('v')?).ok()).max() })
+}
+
+/// The version at `before`, and whether the current one has its tag. Without `--untagged`, which makes sure of the tags
+/// itself, they matter only to a version that changed.
 fn compare_with(root: &Path, before: &str, version: &Version) -> anyhow::Result<(Option<Version>, bool)> {
     let found = version_at(root, before)?;
     if let Ok(Some(same)) = &found
         && same == version
     {
-        // Only the reason mentions the tag here. A shallow clone may lack it, so don't call it missing there.
+        // Without `--untagged`, only the reason mentions the tag here. A shallow clone may lack it, so don't call it missing there.
         return Ok((found?, ensure_all_tags(root).is_err() || tag_exists(root, version)?));
     }
     ensure_all_tags(root)?;
@@ -218,7 +241,7 @@ fn ensure_all_tags(root: &Path) -> anyhow::Result<()> {
 
 fn tag_exists(root: &Path, version: &Version) -> anyhow::Result<bool> {
     let tag = format!("v{version}");
-    Ok(git(root, &["tag", "--list", &tag])?.lines().any(|l| l == tag))
+    Ok(git(root, &["tag", "--no-column", "--list", &tag])?.lines().any(|l| l == tag))
 }
 
 fn read(path: &Path) -> anyhow::Result<String> {

@@ -36,14 +36,24 @@ The version is `workspace.package.version` in the root `Cargo.toml`, or `package
 
 | Event | `release` | `dry-run` | `skip` |
 | --- | --- | --- | --- |
-| Push | The version went up and has no tag | | It didn't change, or its tag exists |
+| Push | The version went up, or with `--untagged` stayed the same, and has no tag | | Its tag exists, or without `--untagged` it didn't change |
 | Tag | The tag is the version | | |
 | Pull request | | Merging it would release, its branch starts with `release/`, or it changes a `--build-path` | Anything else |
 | Manual run | | Always | |
 
 A push releases a version only when it raised it. If that release failed, rerun the failed run: the next push skips the
 version, and its `why` says that this clone has no tag for it. So does a pull request's that keeps that version, unless
-the clone is shallow: a workflow that releases any version without a tag would release it on the merge.
+the clone is shallow.
+
+If your workflow releases any version that has no tag, whichever push raised it, pass `--untagged` to both `push` and
+`pr`. Then a release that failed goes out with the next push, and a version that was there before the workflow with the
+first one. A version without a tag below the highest one that has one is an error, so this isn't for a branch that
+maintains an old version. Pass it only where:
+
+- a version can safely be published again: one whose release failed after some of its crates went out has no tag either.
+- every tag is there, not only every commit. A clone made without tags would release the same version on every push.
+- `pr` runs on the merge commit, with `--base HEAD^1`. On the branch itself, one that fell behind has a version that main
+  has left.
 
 A pull request is compared with its merge base with `--base`, not the base's tip, and asks what the push to main would
 decide once it is merged: a version that went up and has no tag rehearses, whatever the branch is called, and one that
@@ -74,11 +84,11 @@ It isn't part of `check`, which runs on every pull request, including before a v
 | --- | --- |
 | 0 | Decided, or the versions agree |
 | 1 | `check`: the versions disagree |
-| 2 | Can't decide: a tag that isn't the version, a version that went down, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare |
+| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge
-base's; until then `fetch-depth: 2` is enough for `--base HEAD^1`.
+base's, or with `--untagged`; otherwise `fetch-depth: 2` is enough for `--base HEAD^1`.
 
 ## Limits
 
