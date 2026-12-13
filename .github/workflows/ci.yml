@@ -42,7 +42,7 @@ jobs:
     timeout-minutes: 10
     steps:
       # The code, the pinned toolchain and the dependency cache, at the same time. The last steps save what it missed.
-      - uses: kaeawc/ci-setup@1c8b2a2177016a0659cbd1f4195477ceb609ba4c # pins 0.2.0; the release's own tag pins none
+      - uses: tinkworks/ci-setup@1c8b2a2177016a0659cbd1f4195477ceb609ba4c # pins 0.2.0; the release's own tag pins none
         id: setup
         with:
           sha: ${{ inputs.ref }}
@@ -184,4 +184,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       # Adds the commands that find the merge to blame. ci-verdict is only downloaded then.
       - if: failure() && github.workflow == 'CI' && github.event_name == 'push'
-        uses: kaeawc/ci-verdict/red-main@5e673bc63e8ee64567767a04a7ab526a4526e86b
+        uses: tinkworks/ci-verdict/red-main@5e673bc63e8ee64567767a04a7ab526a4526e86b
