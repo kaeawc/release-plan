@@ -1,5 +1,6 @@
 //! Decides what a push, tag or pull request would release, before anything builds.
 
+mod changelog;
 mod decide;
 mod manifest;
 
@@ -10,7 +11,7 @@ use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 use semver::Version;
 
-use decide::{Event, decide};
+use decide::{Changelog, Event, decide};
 
 #[derive(Parser)]
 #[command(
@@ -30,12 +31,18 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// A tag was pushed: release it if it matches the version.
-    Tag { name: String },
+    Tag {
+        name: String,
+        #[command(flatten)]
+        changelog: ChangelogArg,
+    },
     /// Commits were pushed to the main branch: release if they changed the version.
     Push {
         /// The commit the branch was at before.
         #[arg(long)]
         before: String,
+        #[command(flatten)]
+        changelog: ChangelogArg,
     },
     /// A pull request: rehearse the release if it is one, or if it changes how releases are built.
     Pr {
@@ -50,9 +57,18 @@ enum Cmd {
         build_paths: Vec<String>,
         #[arg(long, default_value = "release/")]
         release_prefix: String,
+        #[command(flatten)]
+        changelog: ChangelogArg,
     },
     /// Check that the workspace's own crates, and these other manifests, all carry its version.
     Check { manifests: Vec<PathBuf> },
+}
+
+#[derive(clap::Args)]
+struct ChangelogArg {
+    /// Refuse a release, or a release pull request, whose changelog has no entry for the version.
+    #[arg(long = "changelog", value_name = "PATH")]
+    path: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -69,25 +85,33 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let root = cli.root.as_path();
     let text = read(&root.join("Cargo.toml"))?;
     let version = manifest::version(&text).context("Cargo.toml")?;
-    let event = match cli.command {
+    let (event, changelog) = match cli.command {
         Cmd::Check { manifests } => return check(root, &version, &text, &manifests),
-        Cmd::Tag { name } => Event::Tag { name },
-        Cmd::Push { before } => {
+        Cmd::Tag { name, changelog } => (Event::Tag { name }, changelog),
+        Cmd::Push { before, changelog } => {
             // Without every tag, a version that is already out would look new and be released twice.
             ensure!(
                 git(root, &["rev-parse", "--is-shallow-repository"])?.trim() == "false",
                 "a shallow clone may lack tags: fetch everything first"
             );
-            Event::Push { before: version_at(root, &before)?, tagged: tag_exists(root, &version)? }
+            (Event::Push { before: version_at(root, &before)?, tagged: tag_exists(root, &version)? }, changelog)
         }
-        Cmd::Pr { branch, base, build_paths, release_prefix } => {
+        Cmd::Pr { branch, base, build_paths, release_prefix, changelog } => {
             let changed = git(root, &["diff", "--name-only", "--no-renames", "-z", "--end-of-options", &base, "HEAD", "--"])?;
             let hits = |p: &&str| build_paths.iter().any(|b| if b.ends_with('/') { p.starts_with(b) } else { p == b });
             let build_change = changed.split_terminator('\0').find(hits).map(str::to_owned);
-            Event::PullRequest { release: branch.starts_with(&release_prefix), build_change }
+            (Event::PullRequest { release: branch.starts_with(&release_prefix), build_change }, changelog)
         }
     };
-    print!("{}", decide(&version, &event)?);
+    // Read whatever the event decides, so a file that can't be read is never hidden by a skip.
+    let changelog = match changelog.path {
+        Some(path) => {
+            let has_entry = changelog::has_entry(&read(&root.join(&path))?, &version);
+            Some(Changelog { name: path.display().to_string(), has_entry })
+        }
+        None => None,
+    };
+    print!("{}", decide(&version, &event, changelog.as_ref())?);
     Ok(ExitCode::SUCCESS)
 }
 

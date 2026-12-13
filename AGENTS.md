@@ -5,6 +5,7 @@ Decides what a push, tag or pull request would release, before anything builds.
 ## Map
 
 - `src/decide.rs`: the decision, from an event to `release`, `dry-run` or `skip`. No git, files or clock.
+- `src/changelog.rs`: whether a changelog has an entry for a version. No files.
 - `src/manifest.rs`: versions in `Cargo.toml`.
 - `src/main.rs`: commands; gathers the facts from git.
 
@@ -46,4 +47,3 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ## Next
 
 1. Run beside rust-build's `scripts/release/version.sh` through one real release, then replace it.
-2. Check that the changelog has an entry for the version.

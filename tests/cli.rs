@@ -76,3 +76,34 @@ fn versions_that_disagree_fail_the_check() {
     assert_eq!(release_plan(&root, &["tag", "v1.0.0"]).0, Some(2));
     assert_eq!(release_plan(&root, &["check", "missing/Cargo.toml"]).0, Some(2));
 }
+
+#[test]
+fn a_release_needs_the_changelog_to_have_its_entry() {
+    let root = repo("changelog");
+    let push = |extra: &[&str]| release_plan(&root, &[&["push", "--before", "HEAD^"], extra].concat());
+    let changelog = root.join("CHANGELOG.md");
+    assert_eq!(push(&[]).0, Some(0), "without the flag nothing changes");
+    std::fs::write(&changelog, "# Changelog\n\n## [1.0.0]\n\n- First.\n\n## [1.1.0]\n").expect("write");
+    assert_eq!(push(&["--changelog", "CHANGELOG.md"]), (Some(2), String::new()));
+    std::fs::write(&changelog, "# Changelog\n\n## [1.1.0] - 2026-12-12\n\n- Second.\n").expect("write");
+    let (code, out) = push(&["--changelog", "CHANGELOG.md"]);
+    assert_eq!((code, out.lines().next()), (Some(0), Some("mode=release")));
+    assert_eq!(release_plan(&root, &["tag", "v1.1.0", "--changelog", "CHANGELOG.md"]).0, Some(0));
+    std::fs::write(&changelog, "## 1.0.0\n- First.\n").expect("write");
+    assert_eq!(release_plan(&root, &["tag", "v1.1.0", "--changelog", "CHANGELOG.md"]), (Some(2), String::new()));
+    let pr = |branch: &str| release_plan(&root, &["pr", "--branch", branch, "--base", "HEAD^", "--changelog", "CHANGELOG.md"]);
+    assert_eq!(pr("release/1.1.0"), (Some(2), String::new()));
+    assert_eq!(
+        pr("fix"),
+        (Some(0), "mode=skip\nwhy=the pull request doesn't touch the release build\nversion=1.1.0\ntag=v1.1.0\nprerelease=false\n".into())
+    );
+}
+
+#[test]
+fn a_changelog_that_cannot_be_read_is_an_error_even_when_the_event_skips() {
+    let root = repo("changelog-missing");
+    let args = ["push", "--before", "HEAD", "--changelog", "CHANGELOG.md"];
+    assert_eq!(release_plan(&root, &args), (Some(2), String::new()), "a skip");
+    assert_eq!(release_plan(&root, &["pr", "--branch", "fix", "--base", "HEAD^", "--changelog", "CHANGELOG.md"]).0, Some(2));
+    assert_eq!(release_plan(&root, &["push", "--before", "HEAD"]).0, Some(0));
+}
