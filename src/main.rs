@@ -1,9 +1,5 @@
 //! Decides what a push, tag or pull request would release, before anything builds.
 
-mod changelog;
-mod decide;
-mod manifest;
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -11,7 +7,7 @@ use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 use semver::Version;
 
-use decide::{Changelog, Event, Policy, decide};
+use release_plan::{Changelog, Event, Policy, decide, manifest};
 
 #[derive(Parser)]
 #[command(
@@ -135,15 +131,15 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
     };
     // Read whatever the event decides, so a file that can't be read is never hidden by a skip.
-    let changelog = match changelog.path {
+    let decision = match changelog.path {
         Some(path) => {
-            let name = manifest::name(&text).context("Cargo.toml")?;
-            let has_entry = changelog::has_entry(&read(&root.join(&path))?, &version, name.as_deref());
-            Some(Changelog { name: path.display().to_string(), has_entry })
+            let package = manifest::name(&text).context("Cargo.toml")?;
+            let (name, text) = (path.display().to_string(), read(&root.join(&path))?);
+            decide(&version, &event, Some(&Changelog { name: &name, text: &text, package: package.as_deref() }))?
         }
-        None => None,
+        None => decide(&version, &event, None)?,
     };
-    print!("{}", decide(&version, &event, changelog.as_ref())?);
+    print!("{decision}");
     Ok(ExitCode::SUCCESS)
 }
 
@@ -197,19 +193,20 @@ fn policy(root: &Path, untagged: &UntaggedArg) -> anyhow::Result<Policy> {
 }
 
 /// The version at `before`, and whether the current one has its tag. Without `--untagged`, which makes sure of the tags
-/// itself, they matter only to a version that changed.
-fn compare_with(root: &Path, before: &str, version: &Version) -> anyhow::Result<(Option<Version>, bool)> {
+/// itself, they matter only to a version that changed, so one that didn't may have them unknown.
+fn compare_with(root: &Path, before: &str, version: &Version) -> anyhow::Result<(Option<Version>, Option<bool>)> {
     let found = version_at(root, before)?;
     if let Ok(Some(same)) = &found
         && same == version
     {
         // Without `--untagged`, only the reason mentions the tag here. A shallow clone may lack it, so don't call it missing there.
-        return Ok((found?, ensure_all_tags(root).is_err() || tag_exists(root, version)?));
+        let tagged = if ensure_all_tags(root).is_ok() { Some(tag_exists(root, version)?) } else { None };
+        return Ok((found?, tagged));
     }
     ensure_all_tags(root)?;
     let tagged = tag_exists(root, version)?;
     // A version that is out is never released again, so what came before it doesn't matter.
-    Ok((if tagged { found.unwrap_or(None) } else { found? }, tagged))
+    Ok((if tagged { found.unwrap_or(None) } else { found? }, Some(tagged)))
 }
 
 /// The version at `before`; `None` when there is nothing to compare with: the branch's first push
@@ -227,7 +224,7 @@ fn version_at(root: &Path, before: &str) -> anyhow::Result<anyhow::Result<Option
         return Ok(Ok(None));
     }
     let path = format!("{before}:./Cargo.toml");
-    Ok(git(root, &["show", "--end-of-options", &path]).and_then(|text| manifest::find_version(&text)).context(path))
+    Ok(git(root, &["show", "--end-of-options", &path]).and_then(|text| Ok(manifest::find_version(&text)?)).context(path))
 }
 
 /// Without every tag, a version that is already out would look new and be released twice.

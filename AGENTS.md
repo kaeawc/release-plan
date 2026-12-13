@@ -4,10 +4,11 @@ Decides what a push, tag or pull request would release, before anything builds.
 
 ## Map
 
+- `src/lib.rs`: the public API, for tools that call this crate. Facts and text in, answer out: no git, files or printing.
 - `src/decide.rs`: the decision, from an event to `release`, `dry-run` or `skip`. No git, files or clock.
 - `src/changelog.rs`: whether a changelog has an entry for a version. No files.
 - `src/manifest.rs`: versions in `Cargo.toml`.
-- `src/main.rs`: commands; gathers the facts from git.
+- `src/main.rs`: the commands, a user of the library, and all that clap and anyhow are for. Gathers the facts from git.
 
 A wrong release can't be fixed forward. If a fact is missing, exit 2 and say which; never guess. Every rule in
 `decide` has a test for the case on each side of it.
@@ -22,8 +23,10 @@ A wrong release can't be fixed forward. If a fact is missing, exit 2 and say whi
 - A new dependency needs a reason: `default-features = false`, only the features used, one version
   of every crate (`deny.toml`).
 - No `unsafe`.
-- Unit tests live in the module. `tests/cli.rs` runs the built binary. Tests write only under
-  `CARGO_TARGET_TMPDIR`.
+- What is `pub` in the library is a promise. Breaking it needs the middle version number raised. CI compares a new
+  version with the last release, but doesn't notice a changed type: look for that yourself.
+- Unit tests live in the module. `tests/cli.rs` runs the built binary, `tests/library.rs` uses only the public API.
+  Tests write only under `CARGO_TARGET_TMPDIR`.
 - A number in the README names the machine, the date and the command that reproduces it.
 
 ## Validate
@@ -32,7 +35,8 @@ A wrong release can't be fixed forward. If a fact is missing, exit 2 and say whi
 cargo fmt --check && cargo lint && cargo t
 ```
 
-CI also runs `cargo deny`, `lock-rules`, `repo-rules` (its rules are in `repo-rules.toml`), `cargo shear`,
+CI also runs the example in the library's docs (`cargo test --doc`), `cargo semver-checks` on a version that isn't
+released yet, `cargo deny`, `lock-rules`, `repo-rules` (its rules are in `repo-rules.toml`), `cargo shear`,
 actionlint, zizmor, shellcheck and typos. `ci` is the one check to require.
 
 ## Releasing

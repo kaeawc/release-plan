@@ -1,0 +1,52 @@
+//! Decides what a push, tag or pull request would release, before anything builds.
+//!
+//! This is the library behind the `release-plan` command. It takes facts and text and returns its answer: it doesn't run
+//! git, read files, print or exit. Turn the default features off to leave out what only the command needs.
+//!
+//! The caller gathers the facts, and a wrong one can release by mistake. One that you don't have is `None` or an error,
+//! never a guess.
+//!
+//! Manifests, changelogs and tags can come from strangers. The work grows in proportion to their length, so limit that for
+//! a changelog; [`manifest`] has limits of its own. A reason or an error can repeat a tag or a path from the event.
+//!
+//! ```
+//! use release_plan::{Changelog, Event, Mode, Policy, decide, manifest};
+//!
+//! let now = manifest::version("[package]\nversion = '1.1.0'")?;
+//! let before = manifest::find_version("[package]\nversion = '1.0.0'")?;
+//! let push = Event::Push { before, tagged: Some(false), policy: Policy::Raised };
+//!
+//! let decision = decide(&now, &push, None)?;
+//! assert_eq!(decision.mode, Mode::Release);
+//! assert_eq!(decision.why, "the version went from 1.0.0 to 1.1.0");
+//!
+//! // The same, unless the changelog doesn't cover it.
+//! let changelog = Changelog { name: "CHANGELOG.md", text: "## 1.0.0\n- First", package: None };
+//! let refused = decide(&now, &push, Some(&changelog)).unwrap_err();
+//! assert_eq!(refused.to_string(), "CHANGELOG.md has no entry for 1.1.0");
+//! # Ok::<(), release_plan::Error>(())
+//! ```
+
+#![warn(missing_docs)]
+#![warn(clippy::print_stdout, clippy::print_stderr, clippy::exit)]
+
+mod changelog;
+mod decide;
+pub mod manifest;
+
+pub use decide::{Changelog, Decision, Event, Mode, Policy, decide};
+pub use semver::Version;
+
+/// Why nothing can be decided, or a manifest can't be read.
+///
+/// Its text can quote the caller's facts and files, line breaks too, so escape it before you print it in a log.
+#[derive(Debug)]
+pub struct Error(String);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
