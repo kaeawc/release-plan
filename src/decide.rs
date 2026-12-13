@@ -7,6 +7,8 @@ use semver::Version;
 
 #[derive(Debug)]
 pub(crate) enum Event {
+    /// Somebody started the workflow by hand.
+    Manual,
     Tag {
         name: String,
     },
@@ -69,6 +71,8 @@ pub(crate) fn decide(version: &Version, event: &Event, changelog: Option<&Change
     // Whether a release, now or once merged, needs its changelog entry.
     let mut releases = false;
     let (mode, why) = match event {
+        // Publishing takes a tag or a push to main, never a button.
+        Event::Manual => (Mode::DryRun, "started by hand".into()),
         Event::Tag { name } => {
             let tag = name.strip_prefix('v').and_then(|v| Version::parse(v).ok()).with_context(|| format!("tag `{name}` isn't vX.Y.Z"))?;
             ensure!(tag == *version, "tag {name} doesn't match the version, {version}");
@@ -155,6 +159,12 @@ mod tests {
         for wrong in ["v1.2.4", "1.2.3", "v1.2", "v1.2.3-rc.1", "latest", "v01.2.3"] {
             assert_eq!(mode("1.2.3", tag(wrong)), None, "{wrong}");
         }
+    }
+
+    #[test]
+    fn a_manual_run_only_rehearses() {
+        assert_eq!(mode("1.0.0", Event::Manual), Some(Mode::DryRun));
+        assert_eq!(mode("1.0.0-rc.1", Event::Manual), Some(Mode::DryRun));
     }
 
     #[test]

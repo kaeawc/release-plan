@@ -27,6 +27,7 @@ Linux (x86-64 and ARM, static) and macOS (Apple silicon), each with a `.sha256`.
 release-plan push --before "$BEFORE" >> "$GITHUB_OUTPUT"    # a push to main
 release-plan tag "$TAG" >> "$GITHUB_OUTPUT"                 # a pushed tag
 release-plan pr --branch "$HEAD_REF" --base HEAD^1 --build-path ci/Dockerfile --build-path scripts/release/
+release-plan manual >> "$GITHUB_OUTPUT"                     # a workflow_dispatch run
 release-plan push --before "$BEFORE" --changelog CHANGELOG.md   # refuse a release the changelog doesn't cover
 release-plan check desktop/Cargo.toml                       # do all the versions agree?
 ```
@@ -38,6 +39,7 @@ The version is `workspace.package.version` in the root `Cargo.toml`, or `package
 | Push | The version went up and has no tag | | It didn't change, or its tag exists |
 | Tag | The tag is the version | | |
 | Pull request | | Merging it would release, its branch starts with `release/`, or it changes a `--build-path` | Anything else |
+| Manual run | | Always | |
 
 A pull request is compared with its merge base with `--base`, not the base's tip, and asks what the push to main would
 decide once it is merged: a version that went up and has no tag rehearses, whatever the branch is called, and one that
@@ -48,7 +50,8 @@ parent is the main it was merged into. Don't pass `github.event.pull_request.bas
 main gained since counts as the pull request's. If you check out the branch itself, pass `origin/main`.
 
 A `--build-path` is a whole file, or a directory when it ends in `/`. It starts at the top of the repository, like
-`.github/workflows/release.yml`, even when `--root` is below it.
+`.github/workflows/release.yml`, even when `--root` is below it. One that matches nothing in the checkout or in `--base`
+is an error, so a typo can't hide a change. When a pull request removes a build path, update the workflow in it too.
 
 `tag`, `push` and `pr` take `--changelog <PATH>`, relative to `--root`. A `release`, or a pull request that would
 release or is on a release branch, then needs an entry for the version: a heading of any level for exactly that
@@ -67,7 +70,7 @@ every pull request, including before a version's first release.
 | --- | --- |
 | 0 | Decided, or the versions agree |
 | 1 | `check`: the versions disagree |
-| 2 | Can't decide: a tag that isn't the version, a version that went down, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare |
+| 2 | Can't decide: a tag that isn't the version, a version that went down, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge
