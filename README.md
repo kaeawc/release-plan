@@ -56,7 +56,7 @@ is an error, so a typo can't hide a change. When a pull request removes a build 
 `tag`, `push` and `pr` take `--changelog <PATH>`, relative to `--root`. A `release`, or a pull request that would
 release or is on a release branch, then needs an entry for the version: a heading of any level for exactly that
 version (`## [1.2.0] - 2026-12-12`, `# 1.2.0`, `### v1.2.0`; `1.2.0-rc.1` is another version, `## [Unreleased]` is none)
-with something under it before the next version. Only the package's own name may come first (`## mdBook 0.5.4`). Blank
+with something under it before the next release's heading or a heading with fewer `#`. Only the package's own name may come first (`## mdBook 0.5.4`). Blank
 lines, other headings, link definitions, HTML comments and `---` aren't something. A `skip`, or a `dry-run` only
 because of a `--build-path`, needs none, but the file must still be readable. It isn't part of `check`, which runs on
 every pull request, including before a version's first release.

@@ -3,8 +3,9 @@
 use semver::Version;
 
 /// An entry is a heading of any level for exactly `version`, then a line of substance before the
-/// next heading that is for a version or has fewer `#`. Some tools write `# 1.2.0` above `## 1.1.9`,
-/// and `### Fixed` right under `### 1.1.8`. Fenced code and comments hold no headings.
+/// next heading that has fewer `#`, or the same number and a number such as `1.1` or `Unreleased`, or is
+/// for a version. Some tools write `# 1.2.0` above `## 1.1.9`, and `### Fixed` right under `### 1.1.8`.
+/// Fenced code and comments hold no headings.
 /// `name` is the package's, which may come before the version.
 pub(crate) fn has_entry(text: &str, version: &Version, name: Option<&str>) -> bool {
     let mut fence: Option<&str> = None;
@@ -13,7 +14,8 @@ pub(crate) fn has_entry(text: &str, version: &Version, name: Option<&str>) -> bo
     let mut entry: Option<usize> = None;
     for line in text.lines() {
         let mut trimmed = line.trim();
-        if fence.is_none() && (in_comment || trimmed.starts_with("<!--")) {
+        // Four spaces before it make it code, unless the comment is already open.
+        if fence.is_none() && (in_comment || (trimmed.starts_with("<!--") && !line.starts_with("    "))) {
             while in_comment || trimmed.starts_with("<!--") {
                 let Some(end) = trimmed.find("-->") else {
                     in_comment = true;
@@ -34,7 +36,7 @@ pub(crate) fn has_entry(text: &str, version: &Version, name: Option<&str>) -> bo
             }
         } else if let Some((level, title)) = heading(line) {
             let named = heading_version(title, name);
-            if named.is_some() || entry.is_some_and(|e| level < e) {
+            if named.is_some() || entry.is_some_and(|e| level < e || (level == e && names_a_release(title))) {
                 // Indented, it ends an entry but can't start one.
                 entry = (line.starts_with('#') && named.as_ref() == Some(version)).then_some(level);
             }
@@ -80,6 +82,13 @@ fn heading_version(title: &str, name: Option<&str>) -> Option<Version> {
     Version::parse(title.split(|c: char| c == ']' || c.is_whitespace()).next()?).ok()
 }
 
+/// Whether a title could be another release's, in a form `heading_version` can't read: `1.1`,
+/// `Version 1.1.0`, `1.1.0: Title` or `[Unreleased]`. A wrong yes only refuses an entry.
+fn names_a_release(title: &str) -> bool {
+    let dotted = title.as_bytes().windows(3).any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit());
+    dotted || title.to_ascii_lowercase().contains("unreleased")
+}
+
 /// Blank, a line such as `---`, a link definition such as `[1.2.0]: https://...`, or the empty
 /// `<a name="1.2.0"></a>` some tools put above a heading.
 fn is_filler(line: &str) -> bool {
@@ -87,7 +96,7 @@ fn is_filler(line: &str) -> bool {
     line.is_empty()
         || ['-', '*', '_'].into_iter().any(rule)
         || (line.starts_with('[') && line.contains("]:"))
-        || (line.starts_with("<a ") && line.ends_with("></a>"))
+        || (line.starts_with("<a ") && line.ends_with("></a>") && line.matches('<').count() == 2)
 }
 
 #[cfg(test)]
@@ -171,6 +180,18 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_ends_at_another_release_the_parser_cannot_read() {
+        for next in
+            ["1.1", "Version 1.1.0", "1.1.0: Title", "~~[1.1.0]~~", "other-crate 1.1.0", "[Unreleased]", "UNRELEASED", "2026-12-13 (1.1)"]
+        {
+            assert!(!has(&format!("## [1.2.0]\n\n## {next}\n- Old.\n"), "1.2.0"), "{next}");
+            assert!(has(&format!("## [1.2.0]\n- New.\n\n## {next}\n- Old.\n"), "1.2.0"), "{next}");
+        }
+        assert!(has("## 1.2.0\n\n### Needs Rust 1.80\n- It.\n", "1.2.0"), "a deeper heading is part of it");
+        assert!(has("## 1.2.0\n\n## Fixed in v2\n- It.\n", "1.2.0"), "no dotted number");
+    }
+
+    #[test]
     fn only_the_packages_own_name_may_come_before_the_version() {
         let body = "\n- It.\n";
         for heading in ["## mdBook 1.2.0", "## mdbook v1.2.0 - 2026-12-13", "# mdBook  [1.2.0]"] {
@@ -198,7 +219,16 @@ mod tests {
         ] {
             assert!(!entry(nothing), "{nothing:?}");
         }
-        for something in ["<!-- a -->\n- It.", "<!--\na\n--> It.", "- It. <!-- a -->", "--", "- - It.", "`<!--`", "<a href=\"x\">It</a>"] {
+        for something in [
+            "<a href=\"u\"><img src=\"p\"></a>",
+            "<!-- a -->\n- It.",
+            "<!--\na\n--> It.",
+            "- It. <!-- a -->",
+            "--",
+            "- - It.",
+            "`<!--`",
+            "<a href=\"x\">It</a>",
+        ] {
             assert!(entry(something), "{something:?}");
         }
     }
@@ -209,6 +239,7 @@ mod tests {
         assert!(!has("<!--\n## 1.2.0\n- Never closed.\n", "1.2.0"));
         assert!(has("## 1.2.0\n<!--\n## 1.1.0\n-->\n- It.\n", "1.2.0"), "nor does it end an entry");
         assert!(has("```\n<!--\n```\n## 1.2.0\n- It.\n", "1.2.0"), "a comment in a fence isn't one");
+        assert!(has("- Code:\n\n      <!-- never closed\n\n## 1.2.0\n- It.\n", "1.2.0"), "an indented one is code");
         assert!(has("<!--\n```\n-->\n## 1.2.0\n- It.\n", "1.2.0"), "a fence in a comment isn't one");
     }
 

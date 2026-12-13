@@ -109,7 +109,9 @@ fn a_manual_run_needs_no_history() {
     assert_eq!(release_plan(&root, &["manual"]), (Some(0), want.into()));
     git(&root, &["tag", "v1.1.0"]);
     assert_eq!(release_plan(&root, &["manual"]), (Some(0), want.into()), "a version that is out can be rehearsed");
+    // A `.git` that leads nowhere, or git would find this repository above the scratch one.
     std::fs::remove_dir_all(root.join(".git")).expect("remove");
+    std::fs::write(root.join(".git"), "gitdir: nowhere\n").expect("write");
     assert_eq!(release_plan(&root, &["manual"]), (Some(0), want.into()));
     std::fs::remove_file(root.join("Cargo.toml")).expect("remove");
     assert_eq!(release_plan(&root, &["manual"]), (Some(2), String::new()), "no version");
@@ -295,6 +297,13 @@ fn a_release_needs_the_changelog_to_have_its_entry() {
     let (code, out) = push(&["--changelog", "CHANGELOG.md"]);
     assert_eq!((code, out.lines().next()), (Some(0), Some("mode=release")));
     assert_eq!(release_plan(&root, &["tag", "v1.1.0", "--changelog", "CHANGELOG.md"]).0, Some(0));
+    // The package's own name may come before the version.
+    std::fs::write(&changelog, "## Tool 1.1.0\n- Second.\n").expect("write");
+    assert_eq!(release_plan(&root, &["tag", "v1.1.0", "--changelog", "CHANGELOG.md"]), (Some(2), String::new()), "no name yet");
+    let unnamed = std::fs::read_to_string(root.join("Cargo.toml")).expect("read");
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"tool\"\nversion = \"1.1.0\"\n").expect("write");
+    assert_eq!(release_plan(&root, &["tag", "v1.1.0", "--changelog", "CHANGELOG.md"]).0, Some(0));
+    std::fs::write(root.join("Cargo.toml"), unnamed).expect("write");
     std::fs::write(&changelog, "## 1.0.0\n- First.\n").expect("write");
     assert_eq!(release_plan(&root, &["tag", "v1.1.0", "--changelog", "CHANGELOG.md"]), (Some(2), String::new()));
     let pr = |branch: &str, base: &str| release_plan(&root, &["pr", "--branch", branch, "--base", base, "--changelog", "CHANGELOG.md"]);
