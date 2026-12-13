@@ -65,6 +65,10 @@ fn too_deep(text: &str) -> bool {
             let mut name = String::new();
             Raw::new_unchecked(raw.as_str(), encoding, token.span()).decode_key(&mut name, &mut ());
             path.push(name);
+            // Keys with no dots between them don't raise the depth, and a header can't be that long and be read.
+            if path.len() > MAX_DEPTH {
+                return true;
+            }
         }
         let (close, dots) = &mut open[top];
         match token.kind() {
@@ -111,6 +115,10 @@ fn too_deep(text: &str) -> bool {
 /// The arrays of tables on the way to a header, and the header itself when it is `[[…]]`, each a level of its own.
 /// `arrays` is what earlier headers made, and a new element of an array has none of the arrays under the last.
 fn levels(path: &[String], array: bool, arrays: &mut BTreeSet<Vec<String>>) -> usize {
+    // A header whose keys weren't read is the parser's to refuse.
+    if path.is_empty() {
+        return 0;
+    }
     let above = if array { path.len() - 1 } else { path.len() };
     let on_the_way = (1..=above).filter(|&n| arrays.contains(&path[..n])).count();
     if array {
@@ -236,6 +244,14 @@ mod tests {
         // A new element of an array has none of the arrays the last one had.
         ok(format!("[[a]]\n[[a.b]]\n[[a]]\n[a.b.{}]\n", vec!["c"; 29].join(".")));
         refused(format!("[[a]]\n[[a.b]]\n[[a]]\n[a.b.{}]\n", vec!["c"; 31].join(".")));
+        // A header with no key that can be read is the parser's to refuse, as it was.
+        for text in ["[[]]", "[[ ]]", "[[\"\"\"a\"\"\"]]", "[]", "[[\n]]"] {
+            let error = reason(text);
+            assert!(error.starts_with("TOML parse error"), "{text}: {error}");
+        }
+        // Keys with no dots between them raise no depth, and must not be collected without end.
+        refused(format!("[[{}]]\n[[{0}]]\n", "'a'".repeat(MAX_BYTES / 8)));
+        refused(format!("[{}]\n", "'a'".repeat(33)));
         // What Cargo.toml has.
         ok("[[bin]]\nname = 'a'\n[[bin]]\nname = 'b'\n[[test]]\nname = 't'\n[[example]]\nname = 'e'\n[[bench]]\nname = 'x'\n".into());
         ok("[[bin]]\nname = 'a'\nrequired-features = ['x']\n[target.'cfg(unix)'.dependencies]\nx = { version = '1', features = ['a'] }\n"
