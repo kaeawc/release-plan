@@ -34,16 +34,26 @@ fn too_deep(text: &str) -> bool {
     // What each open bracket is closed by, and the dots since it opened or since its last comma: `a.b.c` is three levels.
     let mut open = vec![(TokenKind::Eof, 0)];
     let mut depth = 0;
+    // The keys of the table header above, which a key under it adds to; and the keys of the header being read.
+    let (mut table, mut header, mut line_start) = (0, None, true);
     for token in Source::new(text).lex() {
         let top = open.len() - 1;
+        if top == 0 && line_start && token.kind() == TokenKind::LeftSquareBracket {
+            (table, header) = (0, Some(0));
+        }
+        line_start &= matches!(token.kind(), TokenKind::Newline | TokenKind::Whitespace | TokenKind::Comment);
         let (close, dots) = &mut open[top];
         match token.kind() {
             TokenKind::Dot => {
                 *dots += 1;
                 depth += 1;
+                header = header.map(|keys| keys + 1);
             }
             TokenKind::Comma => depth -= std::mem::take(dots),
-            TokenKind::Newline if top == 0 => depth -= std::mem::take(dots),
+            TokenKind::Newline if top == 0 => {
+                depth -= std::mem::take(dots);
+                line_start = true;
+            }
             TokenKind::LeftSquareBracket => {
                 open.push((TokenKind::RightSquareBracket, 0));
                 depth += 1;
@@ -56,10 +66,16 @@ fn too_deep(text: &str) -> bool {
             kind if kind == *close && top > 0 => {
                 depth -= *dots + 1;
                 open.pop();
+                if open.len() == 1 {
+                    // Every dot of the header, and the one key that has none.
+                    table = header.take().map_or(table, |dots| dots + 1);
+                }
             }
             _ => {}
         }
-        if depth > MAX_DEPTH {
+        // A dotted key has one key more than dots.
+        let key = usize::from(top == 0 && token.kind() == TokenKind::Equals);
+        if table + depth + key > MAX_DEPTH {
             return true;
         }
     }
@@ -151,6 +167,16 @@ mod tests {
         assert_eq!(reason(&format!("[{}]", vec!["a"; 33].join("."))), deep);
         assert_eq!(reason(&format!("x = {}", "[".repeat(33))), deep);
         assert_eq!(reason(&format!("x = {}", "[}".repeat(33))), deep, "a wrong bracket closes nothing");
+
+        // A header's keys and a dotted key under it nest together.
+        let under = |header: usize, dotted: usize| format!("[{}]\n{} = 1\n", vec!["a"; header].join("."), vec!["b"; dotted].join("."));
+        assert_eq!(find_version(&under(16, 16)).unwrap(), None);
+        assert_eq!(find_version(&under(31, 1)).unwrap(), None);
+        for text in [under(32, 32), under(32, 1), under(17, 16)] {
+            assert_eq!(reason(&text), deep, "{text}");
+        }
+        let array = format!("[[{}]]\n{} = 1\n", vec!["a"; 32].join("."), "b");
+        assert_eq!(reason(&array), deep);
 
         let version = |len: usize| format!("[package]\nversion = '1.0.0-{}'", "a".repeat(len - 6));
         assert!(find_version(&version(255)).unwrap().is_some());

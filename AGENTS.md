@@ -46,7 +46,8 @@ Merging a version change publishes it. Do it without asking once the version is 
 
 ## Main is red
 
-The run summary lists the merges it covers. Run the failed test alone at a commit in that range
+The run summary lists the merges it covers, and the `ci` job's last step (ci-verdict's `red-main`) adds the commands
+that find the one to blame. Run the failed test alone at a commit in that range
 until you find the one that broke it, then fix forward:
 
 ```bash
