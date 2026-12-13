@@ -13,6 +13,11 @@ name = "release-plan"
 path = "src/main.rs"
 required-features = ["cli"]
 
+# The tests run the binary, which needs `cli`.
+[[test]]
+name = "cli"
+required-features = ["cli"]
+
 # The command needs `cli`; without it, what is left is the library.
 [features]
 default = ["cli"]
