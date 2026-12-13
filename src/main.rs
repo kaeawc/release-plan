@@ -62,7 +62,7 @@ enum Cmd {
         #[command(flatten)]
         changelog: ChangelogArg,
     },
-    /// Check that the workspace's own crates, and these other manifests, all carry its version.
+    /// Check that the versions the workspace pins its own crates to, and those of these other manifests, are its own.
     Check { manifests: Vec<PathBuf> },
 }
 
@@ -120,7 +120,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
 }
 
 fn check(root: &Path, version: &Version, text: &str, manifests: &[PathBuf]) -> anyhow::Result<ExitCode> {
-    let mut problems = manifest::stale_pins(text, version)?;
+    let pins = manifest::pins(text)?;
+    ensure!(
+        !pins.is_empty() || !manifests.is_empty(),
+        "nothing to check: the workspace pins none of its own crates, and no manifest was named"
+    );
+    let want = [version.to_string(), format!("={version}")];
+    let stale = pins.iter().filter(|(_, pin)| !want.contains(pin));
+    let mut problems: Vec<String> = stale.map(|(name, pin)| format!("Cargo.toml pins {name} to {pin}, not {version}")).collect();
     for path in manifests {
         let other = manifest::version(&read(&root.join(path))?).with_context(|| format!("{}", path.display()))?;
         if other != *version {
