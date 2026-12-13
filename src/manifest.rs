@@ -13,8 +13,12 @@ pub(crate) fn version(text: &str) -> anyhow::Result<Version> {
 pub(crate) fn find_version(text: &str) -> anyhow::Result<Option<Version>> {
     let table: Table = text.parse()?;
     let workspace = table.get("workspace").and_then(|w| w.get("package"));
-    let version = [workspace, table.get("package")].into_iter().flatten().find_map(|p| p.get("version")?.as_str());
-    version.map(|v| Version::parse(v).with_context(|| format!("version `{v}`"))).transpose()
+    let Some(version) = [workspace, table.get("package")].into_iter().flatten().find_map(|p| p.get("version")) else {
+        return Ok(None);
+    };
+    // Also `version.workspace = true` with no workspace version here: there is one, somewhere else.
+    let text = version.as_str().context("the version isn't written out")?;
+    Version::parse(text).map(Some).with_context(|| format!("version `{text}`"))
 }
 
 /// The workspace's own crates (path dependencies) that are pinned to another version: crates.io
@@ -50,7 +54,12 @@ mod tests {
         for none in ["", "[package]\nname = 'a'", "[workspace]\nmembers = []"] {
             assert_eq!(find_version(none).unwrap(), None, "{none:?}");
         }
-        for bad in ["[package]\nversion = '1.0'", "<<<<<<< HEAD\n[package]\nversion = '1.0.0'"] {
+        for bad in [
+            "[package]\nversion = '1.0'",
+            "[package]\nversion = 1.2",
+            "[package]\nversion.workspace = true",
+            "<<<<<<< HEAD\n[package]\nversion = '1.0.0'",
+        ] {
             assert!(find_version(bad).is_err(), "{bad:?}");
         }
     }

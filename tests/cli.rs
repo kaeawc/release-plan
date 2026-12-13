@@ -61,6 +61,7 @@ fn a_version_is_the_first_only_if_the_manifest_before_had_none() {
         (Some("[workspace]\nmembers = []\n"), Some(first)),
         (Some("<<<<<<< HEAD\n[package]\nversion = \"1.2.0\"\n"), None),
         (Some("[package]\nversion = \"1.2\"\n"), None),
+        (Some("[package]\nversion.workspace = true\n"), None),
     ] {
         commit(before);
         set_version(&root, "1.2.0");
@@ -72,6 +73,12 @@ fn a_version_is_the_first_only_if_the_manifest_before_had_none() {
                 None => assert_eq!((code, out), (Some(2), String::new()), "{before:?}"),
             }
         }
+    }
+    // The last one above can't be read. Once 1.2.0 is out that no longer matters.
+    git(&root, &["tag", "v1.2.0"]);
+    for args in [&["push", "--before", "HEAD^"][..], &["pr", "--branch", "fix", "--base", "HEAD^"]] {
+        let (code, out) = release_plan(&root, args);
+        assert_eq!((code, out.lines().next()), (Some(0), Some("mode=skip")), "{args:?}");
     }
 }
 

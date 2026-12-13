@@ -91,21 +91,15 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Tag { name, changelog } => (Event::Tag { name }, changelog),
         Cmd::Push { before, changelog } => {
             ensure_all_tags(root)?;
-            (Event::Push { before: version_at(root, &before)?, tagged: tag_exists(root, &version)? }, changelog)
+            let (before, tagged) = compare_with(root, &before, &version)?;
+            (Event::Push { before, tagged }, changelog)
         }
         Cmd::Pr { branch, base, build_paths, release_prefix, changelog } => {
             // Not the base's tip: a branch that fell behind would look as if it undid what the base gained.
             let fork = git(root, &["merge-base", "--end-of-options", &base, "HEAD"])
                 .with_context(|| format!("can't find the merge base of `{base}` and HEAD"))?;
             let fork = fork.trim();
-            let before = version_at(root, fork)?;
-            // Tags matter only to a version that merging would change.
-            let tagged = if before.as_ref() == Some(&version) {
-                false
-            } else {
-                ensure_all_tags(root)?;
-                tag_exists(root, &version)?
-            };
+            let (before, tagged) = compare_with(root, fork, &version)?;
             let changed = git(root, &["diff", "--name-only", "--no-renames", "-z", "--end-of-options", fork, "HEAD", "--"])?;
             let hits = |p: &&str| build_paths.iter().any(|b| if b.ends_with('/') { p.starts_with(b) } else { p == b });
             let build_change = changed.split_terminator('\0').find(hits).map(str::to_owned);
@@ -138,22 +132,37 @@ fn check(root: &Path, version: &Version, text: &str, manifests: &[PathBuf]) -> a
     Ok(if problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
+/// The version at `before`, and whether the current one has its tag. Tags matter only to a version
+/// that changed, so they aren't needed for one that didn't.
+fn compare_with(root: &Path, before: &str, version: &Version) -> anyhow::Result<(Option<Version>, bool)> {
+    let found = version_at(root, before)?;
+    if let Ok(Some(same)) = &found
+        && same == version
+    {
+        return Ok((found?, false));
+    }
+    ensure_all_tags(root)?;
+    let tagged = tag_exists(root, version)?;
+    // A version that is out is never released again, so what came before it doesn't matter.
+    Ok((if tagged { found.unwrap_or(None) } else { found? }, tagged))
+}
+
 /// The version at `before`; `None` when there is nothing to compare with: the branch's first push
-/// (GitHub sends zeros), or a commit from before the manifest had a version.
-fn version_at(root: &Path, before: &str) -> anyhow::Result<Option<Version>> {
+/// (GitHub sends zeros), or a commit from before the manifest had a version. The outer error is a
+/// commit that isn't here, the inner one a manifest that is there but can't be read.
+fn version_at(root: &Path, before: &str) -> anyhow::Result<anyhow::Result<Option<Version>>> {
     if !before.is_empty() && before.bytes().all(|b| b == b'0') {
-        return Ok(None);
+        return Ok(Ok(None));
     }
     // Git says nothing more with --quiet, so neither does the error.
     git(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{before}^{{commit}}")])
         .ok()
         .with_context(|| format!("no commit `{before}` here"))?;
-    // A manifest that is there but can't be read isn't a missing one: its version could be today's.
-    let manifest = format!("{before}:./Cargo.toml");
     if git(root, &["ls-tree", "--name-only", "--end-of-options", before, "./Cargo.toml"])?.is_empty() {
-        return Ok(None);
+        return Ok(Ok(None));
     }
-    manifest::find_version(&git(root, &["show", "--end-of-options", &manifest])?).with_context(|| manifest)
+    let path = format!("{before}:./Cargo.toml");
+    Ok(git(root, &["show", "--end-of-options", &path]).and_then(|text| manifest::find_version(&text)).context(path))
 }
 
 /// Without every tag, a version that is already out would look new and be released twice.
