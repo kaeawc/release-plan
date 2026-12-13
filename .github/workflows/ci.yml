@@ -43,6 +43,8 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.ref }}
+          # release-plan needs every tag and the commit main was at before.
+          fetch-depth: 0
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -58,6 +60,19 @@ jobs:
       - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
           TEST: ${{ inputs.test }}
+      # Run on itself, with the binary the tests just built. It only prints: release.yml publishes.
+      - name: release-plan
+        if: ${{ !inputs.test }}
+        env:
+          EVENT: ${{ github.event_name }}
+          BRANCH: ${{ github.head_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          target/ci/release-plan check
+          case "$EVENT" in
+            pull_request) target/ci/release-plan pr --branch "$BRANCH" --base HEAD^1 --build-path .github/workflows/release.yml ;;
+            push) target/ci/release-plan push --before "$BEFORE" ;;
+          esac
 
   # No compiling: dependencies, unused dependencies, workflows, shell, spelling.
   policy:

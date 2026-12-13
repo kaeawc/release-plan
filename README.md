@@ -41,7 +41,7 @@ went down to a version with no tag is an error now, before the merge.
 
 In GitHub Actions, pass `--base HEAD^1`: `actions/checkout` checks out the pull request merged into main, and its first
 parent is the main it was merged into. Don't pass `github.event.pull_request.base.sha`. It can be older, and then what
-main gained since counts as the pull request's.
+main gained since counts as the pull request's. If you check out the branch itself, pass `origin/main`.
 
 `tag`, `push` and `pr` take `--changelog <PATH>`, relative to `--root`. A `release`, or a pull request that would
 release or is on a release branch, then needs an entry for the version: a `## ` heading for exactly that version
