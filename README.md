@@ -27,6 +27,7 @@ Linux (x86-64 and ARM, static) and macOS (Apple silicon), each with a `.sha256`.
 release-plan push --before "$BEFORE" >> "$GITHUB_OUTPUT"    # a push to main
 release-plan tag "$TAG" >> "$GITHUB_OUTPUT"                 # a pushed tag
 release-plan pr --branch "$HEAD_REF" --base HEAD^1 --build-path ci/Dockerfile --build-path scripts/release/
+release-plan manual >> "$GITHUB_OUTPUT"                     # a workflow_dispatch run
 release-plan push --before "$BEFORE" --changelog CHANGELOG.md   # refuse a release the changelog doesn't cover
 release-plan check desktop/Cargo.toml                       # do all the versions agree?
 ```
@@ -38,6 +39,7 @@ The version is `workspace.package.version` in the root `Cargo.toml`, or `package
 | Push | The version went up and has no tag | | It didn't change, or its tag exists |
 | Tag | The tag is the version | | |
 | Pull request | | Merging it would release, its branch starts with `release/`, or it changes a `--build-path` | Anything else |
+| Manual run | | Always | |
 
 A pull request is compared with its merge base with `--base`, not the base's tip, and asks what the push to main would
 decide once it is merged: a version that went up and has no tag rehearses, whatever the branch is called, and one that

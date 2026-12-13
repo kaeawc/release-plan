@@ -62,6 +62,8 @@ enum Cmd {
         #[command(flatten)]
         changelog: ChangelogArg,
     },
+    /// The workflow was started by hand: rehearse, whatever the version and the tags are.
+    Manual,
     /// Check that the versions the workspace pins its own crates to, and those of these other manifests, are its own.
     Check { manifests: Vec<PathBuf> },
 }
@@ -89,6 +91,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let version = manifest::version(&text).context("Cargo.toml")?;
     let (event, changelog) = match cli.command {
         Cmd::Check { manifests } => return check(root, &version, &text, &manifests),
+        Cmd::Manual => (Event::Manual, ChangelogArg { path: None }),
         Cmd::Tag { name, changelog } => (Event::Tag { name }, changelog),
         Cmd::Push { before, changelog } => {
             ensure_all_tags(root)?;
