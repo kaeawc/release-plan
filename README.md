@@ -148,8 +148,11 @@ release-plan pick --commits commits.txt --highest 0.4.0 [--max-commits 10] [--ma
 ```
 
 `--commits` lists `main`'s first-parent commits, the tip first, one a line: the SHA, the commit time in seconds since
-1970, and the verdict of that commit's own CI push run, its latest attempt (`success`, `failure`, `cancelled`,
-`pending` or `none`). `-` reads them from stdin. `--highest` is the highest version that has a tag, or `none`.
+1970, and the verdict of that commit's own CI push run, its latest attempt, as GitHub gives it: the run's status, or its conclusion once it is `completed`, or `none` for no
+run. The words are `lock`'s (above), with `cancelled` kept apart: `success`; `cancelled`; not finished (`queued`,
+`in_progress`, `waiting`, `requested`, `pending`, `running`) is pending; every other conclusion (`failure`,
+`timed_out`, `startup_failure`, `neutral`, `skipped`, `stale`, `action_required`) is a failure. Anything else is an
+error. `-` reads them from stdin. `--highest` is the highest version that has a tag, or `none`.
 
 ```text
 0f3c…  1765700000  failure

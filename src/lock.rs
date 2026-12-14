@@ -48,9 +48,10 @@ pub enum RunStatus {
 }
 
 /// GitHub's run statuses that mean it hasn't finished.
-const RUNNING: [&str; 6] = ["running", "queued", "in_progress", "waiting", "requested", "pending"];
+pub(crate) const RUNNING: [&str; 6] = ["running", "queued", "in_progress", "waiting", "requested", "pending"];
 /// GitHub's conclusions of a run that finished other than with success.
-const FAILED: [&str; 8] = ["failure", "cancelled", "timed_out", "startup_failure", "neutral", "skipped", "stale", "action_required"];
+pub(crate) const FAILED: [&str; 8] =
+    ["failure", "cancelled", "timed_out", "startup_failure", "neutral", "skipped", "stale", "action_required"];
 
 impl std::str::FromStr for RunStatus {
     type Err = Error;
