@@ -454,24 +454,45 @@ fn lock_decides_from_flags() {
     assert_eq!(lock(&["--owner", "none"]), (Some(0), "action=continue\nwhy=no release holds the lock\n".into()));
     assert_eq!(lock(&["--owner", "7"]).1.lines().next(), Some("action=continue"));
     assert_eq!(lock(&["--owner", "unknown"]).1.lines().next(), Some("action=refuse"));
-    let other = |status: &str, tagged: &str, past: &str| {
-        lock(&["--owner", "3", "--owner-status", status, "--tagged", tagged, "--main-past", past]).1.lines().next().map(str::to_owned)
+    let other = |status: &str, tag_run: &str, past: &str| {
+        lock(&["--owner", "3", "--owner-status", status, "--tag-run", tag_run, "--main-past", past]).1.lines().next().map(str::to_owned)
     };
-    assert_eq!(other("running", "true", "true").as_deref(), Some("action=refuse"));
-    assert_eq!(other("cancelled", "false", "false").as_deref(), Some("action=delete"));
-    assert_eq!(other("cancelled", "true", "true").as_deref(), Some("action=rerun-failed"));
-    assert_eq!(other("success", "true", "false").as_deref(), Some("action=rerun-bump"));
-    assert_eq!(other("success", "true", "true").as_deref(), Some("action=delete"));
+    assert_eq!(other("running", "3", "true").as_deref(), Some("action=refuse"));
+    assert_eq!(other("cancelled", "none", "false").as_deref(), Some("action=delete"));
+    assert_eq!(other("cancelled", "3", "true").as_deref(), Some("action=rerun-failed"));
+    assert_eq!(other("success", "3", "false").as_deref(), Some("action=rerun-bump"));
+    assert_eq!(other("success", "3", "true").as_deref(), Some("action=delete"));
+    // The tag names another run, or none: a person finishes it, unless main is past another run's.
+    for status in ["success", "failure"] {
+        assert_eq!(other(status, "5", "false").as_deref(), Some("action=refuse"), "{status}");
+        assert_eq!(other(status, "5", "true").as_deref(), Some("action=delete"), "{status}");
+        assert_eq!(other(status, "unknown", "true").as_deref(), Some("action=refuse"), "{status}");
+    }
     // `--held` compares with main's version in Cargo.toml, 1.1.0.
     for (held, want) in [("1.0.0", "action=delete"), ("1.1.0", "action=rerun-bump")] {
-        let (code, out) = lock(&["--owner", "3", "--owner-status", "success", "--tagged", "true", "--held", held]);
+        let (code, out) = lock(&["--owner", "3", "--owner-status", "success", "--tag-run", "3", "--held", held]);
         assert_eq!((code, out.lines().next()), (Some(0), Some(want)), "{held}");
     }
     // A fact the case needs, missing or wrong, is an error.
-    assert_eq!(lock(&["--owner", "3", "--owner-status", "success", "--tagged", "true"]), (Some(2), String::new()));
+    assert_eq!(lock(&["--owner", "3", "--owner-status", "success", "--tag-run", "3"]), (Some(2), String::new()));
+    assert_eq!(lock(&["--owner", "3", "--owner-status", "success"]), (Some(2), String::new()));
     assert_eq!(lock(&["--owner", "3"]), (Some(2), String::new()));
     assert_eq!(lock(&["--owner", "someone"]).0, Some(2));
     assert_eq!(lock(&["--owner", "3", "--owner-status", "done"]).0, Some(2));
+    for bad in ["true", "", "-1", "run 3"] {
+        assert_eq!(lock(&["--owner", "3", "--owner-status", "success", "--tag-run", bad, "--main-past", "true"]).0, Some(2), "{bad:?}");
+    }
+    assert_eq!(lock(&["--owner", "3", "--owner-status", "success", "--tagged", "true", "--main-past", "true"]).0, Some(2), "gone");
+    // Every status and conclusion GitHub gives a run: not finished, or finished other than with success.
+    for status in ["queued", "in_progress", "waiting", "requested", "pending"] {
+        assert_eq!(other(status, "3", "true").as_deref(), Some("action=refuse"), "{status}");
+    }
+    for status in ["timed_out", "startup_failure", "neutral", "skipped", "stale", "action_required"] {
+        assert_eq!(other(status, "none", "false").as_deref(), Some("action=delete"), "{status}");
+        assert_eq!(other(status, "3", "true").as_deref(), Some("action=rerun-failed"), "{status}");
+    }
+    let (code, out) = lock(&["--owner", "3", "--owner-status", "unknown", "--tag-run", "3", "--main-past", "true"]);
+    assert_eq!((code, out.lines().next()), (Some(0), Some("action=refuse")), "an owner that can't be read");
 }
 
 const MANIFEST: &str =
@@ -536,6 +557,63 @@ fn bump_keeps_a_version_main_raised_and_refuses_what_it_cant_write() {
     let readme = std::fs::read_to_string(root.join("README.md")).expect("read");
     assert_eq!(release_plan(&root, &["bump", "--released", "0.5.0"]), (Some(2), String::new()));
     assert_eq!(std::fs::read_to_string(root.join("README.md")).expect("read"), readme);
+}
+
+/// An older release's bump, written after a newer one's merged: tinkworks/release-plan#48.
+#[test]
+fn bump_never_lowers_a_readme_pin() {
+    let root = tool("bump-pins", "0.5.1", "0.5.0");
+    assert_eq!(release_plan(&root, &["bump", "--released", "0.4.0"]), (Some(0), "version=0.5.1\nchanged=\n".into()));
+    assert_eq!(std::fs::read_to_string(root.join("README.md")).expect("read"), README.replace("{}", "0.5.0"));
+}
+
+/// ci-setup's `index.js` reads binary.json to choose which binary to download: tinkworks/release-plan#48.
+#[test]
+fn scope_takes_binary_json_only_as_the_copy_given() {
+    let root = tool("scope-binary", "0.4.0", "0.3.0");
+    let write = |text: &str, message: &str| {
+        std::fs::write(root.join("binary.json"), text).expect("write");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", message]);
+    };
+    let scope = |extra: &[&str]| release_plan(&root, &[&["scope", "--base", "HEAD^", "--head", "HEAD"], extra].concat());
+    write("{\"version\": \"0.4.0\"}\n", "the release's binary.json");
+    git(&root, &["tag", "v0.4.0"]);
+    assert_eq!(scope(&["--binary-json", "v0.4.0:binary.json"]), (Some(0), "only=true\nwhy=only versions move\n".into()));
+    let unchecked = "only=false\nwhy=binary.json: changed, and no copy was given that it must equal\n";
+    assert_eq!(scope(&[]), (Some(0), unchecked.into()));
+    write("{\"version\": \"0.4.0\", \"url\": \"https://example.invalid\"}\n", "another binary");
+    assert_eq!(
+        scope(&["--binary-json", "v0.4.0:binary.json"]),
+        (Some(0), "only=false\nwhy=binary.json: not the copy it must equal\n".into())
+    );
+    // A copy that can't be read is an error, even when the diff doesn't need it.
+    for bad in ["v0.4.0", "v0.4.0:missing.json", "no-such-tag:binary.json"] {
+        assert_eq!(scope(&["--binary-json", bad]), (Some(2), String::new()), "{bad}");
+    }
+    assert_eq!(scope(&["--binary-json=-p:binary.json"]), (Some(2), String::new()), "never an option for git");
+}
+
+/// Compared byte for byte: read lossily, a byte that isn't UTF-8 would equal the copy's U+FFFD (tinkworks/release-plan#49).
+#[test]
+fn scope_compares_binary_json_and_versions_exactly() {
+    let root = tool("scope-bytes", "0.4.0", "0.3.0");
+    let write = |path: &str, bytes: &[u8], message: &str| {
+        std::fs::write(root.join(path), bytes).expect("write");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", message]);
+    };
+    let scope = |extra: &[&str]| release_plan(&root, &[&["scope", "--base", "HEAD^", "--head", "HEAD"], extra].concat());
+    write("binary.json", "{\"url\": \"\u{FFFD}\"}\n".as_bytes(), "the release's binary.json");
+    git(&root, &["tag", "v0.4.0"]);
+    assert_eq!(scope(&["--binary-json", "v0.4.0:binary.json"]).1.lines().next(), Some("only=true"));
+    write("binary.json", b"{\"url\": \"\xff\"}\n", "a byte that isn't UTF-8");
+    assert_eq!(scope(&["--binary-json", "v0.4.0:binary.json"]), (Some(0), "only=false\nwhy=binary.json: not UTF-8\n".into()));
+    git(&root, &["tag", "bad"]);
+    assert_eq!(scope(&["--binary-json", "bad:binary.json"]), (Some(2), String::new()), "a copy that isn't UTF-8");
+    write("README.md", b"# my-tool \xfe\n", "base");
+    write("README.md", b"# my-tool \xff\n", "another byte");
+    assert_eq!(scope(&[]), (Some(0), "only=false\nwhy=README.md: not UTF-8\n".into()));
 }
 
 #[cfg(unix)]

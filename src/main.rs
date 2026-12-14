@@ -97,12 +97,14 @@ enum Cmd {
         /// The run id the lock names, `none` when there is no lock, `unknown` when it names none.
         #[arg(long)]
         owner: String,
-        /// The owner run's state: running, success, failure, cancelled or unknown (it can't be read).
+        /// The owner run's status as GitHub gives it, or its conclusion once completed (queued, success, failure,
+        /// cancelled and the rest); unknown when it can't be read.
         #[arg(long)]
         owner_status: Option<String>,
-        /// Whether the tag of the version at the lock's C exists, on C or its pin child.
-        #[arg(long)]
-        tagged: Option<bool>,
+        /// The run that the annotation of the tag of the version at the lock's C names: a run id, `none` when there is
+        /// no such tag, `unknown` when the tag names no run (lightweight, or made by hand).
+        #[arg(long, value_name = "RUN")]
+        tag_run: Option<String>,
         /// Whether main's version is above the version at the lock's C.
         #[arg(long)]
         main_past: Option<bool>,
@@ -122,6 +124,10 @@ enum Cmd {
         base: String,
         #[arg(long)]
         head: String,
+        /// The copy binary.json must equal if the diff adds or changes it, as `<rev>:<path>`, such as
+        /// `v0.4.0:binary.json`. Without it, a change to binary.json is not only versions.
+        #[arg(long, value_name = "REV:PATH")]
+        binary_json: Option<String>,
     },
 }
 
@@ -178,30 +184,28 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             print!("{picked}");
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Lock { run, owner, owner_status, tagged, main_past, held } => {
+        Cmd::Lock { run, owner, owner_status, tag_run, main_past, held } => {
             let owner = match owner.as_str() {
                 "none" => lock::Owner::Nobody,
                 "unknown" => lock::Owner::Unknown,
                 id => lock::Owner::Run(id.parse().with_context(|| format!("--owner `{id}` isn't a run id, none or unknown"))?),
             };
-            let status = owner_status
-                .map(|s| match s.as_str() {
-                    "running" => Ok(lock::RunStatus::Running),
-                    "success" => Ok(lock::RunStatus::Success),
-                    "failure" | "cancelled" => Ok(lock::RunStatus::Failure),
-                    "unknown" => Ok(lock::RunStatus::Unknown),
-                    other => Err(anyhow::anyhow!("--owner-status `{other}` isn't running, success, failure, cancelled or unknown")),
-                })
-                .transpose()?;
+            let tag = match tag_run.as_deref() {
+                None => None,
+                Some("none") => Some(lock::Tag::Missing),
+                Some("unknown") => Some(lock::Tag::Unnamed),
+                Some(id) => Some(lock::Tag::Run(id.parse().with_context(|| format!("--tag-run `{id}` isn't a run id, none or unknown"))?)),
+            };
+            let status = owner_status.map(|s| s.parse::<lock::RunStatus>()).transpose().context("--owner-status")?;
             let main_past = match held {
                 Some(held) => Some(manifest::version(&read(&root.join("Cargo.toml"))?).context("Cargo.toml")? > held),
                 None => main_past,
             };
-            print!("{}", lock::decide(&lock::Facts { run, owner, status, tagged, main_past })?);
+            print!("{}", lock::decide(&lock::Facts { run, owner, status, tag, main_past })?);
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Bump { released } => bump_files(root, &released),
-        Cmd::Scope { base, head } => only_versions(root, &base, &head),
+        Cmd::Scope { base, head, binary_json } => only_versions(root, &base, &head, binary_json.as_deref()),
         command => release_event(root, command),
     }
 }
@@ -258,7 +262,8 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Writes main's next version after `released` into Cargo.toml and Cargo.lock, and `released` into the README's pins.
+/// Writes main's next version after `released` into Cargo.toml and Cargo.lock, and `released` into the README's pins
+/// that are below it.
 fn bump_files(root: &Path, released: &Version) -> anyhow::Result<ExitCode> {
     let text = read(&root.join("Cargo.toml"))?;
     let main = manifest::version(&text).context("Cargo.toml")?;
@@ -270,7 +275,7 @@ fn bump_files(root: &Path, released: &Version) -> anyhow::Result<ExitCode> {
         files.push(("Cargo.lock", lock, new));
     }
     if let Some(readme) = read_if_there(&root.join("README.md"))? {
-        let new = bump::readme(&readme, &name, released);
+        let new = bump::readme(&readme, &name, released).context("README.md")?;
         files.push(("README.md", readme, new));
     }
     // Everything is worked out before anything is written.
@@ -291,11 +296,23 @@ fn read_if_there(path: &Path) -> anyhow::Result<Option<String>> {
     }
 }
 
-/// Prints whether the diff from `base` to `head` only moves versions.
-fn only_versions(root: &Path, base: &str, head: &str) -> anyhow::Result<ExitCode> {
+/// Prints whether the diff from `base` to `head` only moves versions, `binary.json` changing only to the copy at
+/// `binary_json`, a `<rev>:<path>`.
+fn only_versions(root: &Path, base: &str, head: &str, binary_json: Option<&str>) -> anyhow::Result<ExitCode> {
+    // Read whether or not the diff needs it, so a copy that isn't there is never hidden.
+    let binary_json = match binary_json {
+        Some(spec) => {
+            ensure!(spec.contains(':') && !spec.starts_with('-'), "--binary-json `{spec}` isn't `<rev>:<path>`");
+            let text = blob_text(root, spec).with_context(|| format!("--binary-json `{spec}`"))?;
+            Some(text.with_context(|| format!("--binary-json `{spec}` isn't UTF-8"))?)
+        }
+        None => None,
+    };
     let raw = git(root, &["diff", "--raw", "--no-renames", "--no-abbrev", "-z", "--end-of-options", base, head, "--"])?;
     let fields: Vec<&str> = raw.split_terminator('\0').collect();
     let mut changes = Vec::new();
+    // A file read that isn't UTF-8 is never only a version: compared as text, it would be compared lossily.
+    let mut not_text = None;
     for pair in fields.chunks(2) {
         let [meta, path] = pair else { bail!("git diff --raw: an entry without a path") };
         let meta: Vec<&str> = meta.trim_start_matches(':').split_whitespace().collect();
@@ -303,15 +320,25 @@ fn only_versions(root: &Path, base: &str, head: &str) -> anyhow::Result<ExitCode
         let status = status.chars().next().context("git diff --raw: no status")?;
         let mut change =
             scope::Change { status, path: (*path).to_owned(), old_mode: old_mode.into(), new_mode: new_mode.into(), ..Default::default() };
-        // Only these are read, and only when they change in place.
+        // Only these are read, and only when they change in place; binary.json also when it is added.
+        let mut text = |blob: &str| -> anyhow::Result<String> {
+            let read = blob_text(root, blob)?;
+            if read.is_none() && not_text.is_none() {
+                not_text = Some(format!("{path}: not UTF-8"));
+            }
+            Ok(read.unwrap_or_default())
+        };
         if status == 'M' && ["Cargo.toml", "Cargo.lock", "README.md"].contains(path) {
-            change.old = git(root, &["cat-file", "blob", old_blob])?;
-            change.new = git(root, &["cat-file", "blob", new_blob])?;
+            change.old = text(old_blob)?;
+            change.new = text(new_blob)?;
+        }
+        if matches!(status, 'A' | 'M') && *path == "binary.json" && binary_json.is_some() {
+            change.new = text(new_blob)?;
         }
         changes.push(change);
     }
     let name = git(root, &["show", "--end-of-options", &format!("{head}:Cargo.toml")]).ok().and_then(|t| manifest::name(&t).ok().flatten());
-    let why = scope::why_not(&changes, name.as_deref());
+    let why = not_text.or_else(|| scope::why_not(&changes, name.as_deref(), binary_json.as_deref()));
     println!("only={}", why.is_none());
     println!("why={}", why.as_deref().unwrap_or("only versions move").replace(['\r', '\n'], " "));
     Ok(ExitCode::SUCCESS)
@@ -420,9 +447,19 @@ fn read(path: &Path) -> anyhow::Result<String> {
 }
 
 fn git(root: &Path, args: &[&str]) -> anyhow::Result<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(root, args)?).into_owned())
+}
+
+/// What git prints, byte for byte.
+fn git_bytes(root: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
     let out = Command::new("git").arg("-C").arg(root).args(args).output().context("start git")?;
     if !out.status.success() {
         bail!("git {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
+}
+
+/// A blob's text, exactly: `None` if it isn't UTF-8, never a lossy copy in which two different files could look equal.
+fn blob_text(root: &Path, blob: &str) -> anyhow::Result<Option<String>> {
+    Ok(String::from_utf8(git_bytes(root, &["cat-file", "blob", blob])?).ok())
 }

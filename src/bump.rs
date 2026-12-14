@@ -122,17 +122,29 @@ pub fn lockfile(text: &str, name: &str, version: &Version) -> Result<String, Err
     Ok(out)
 }
 
-/// The README with every `name@X.Y.Z` pin set to `version`, the one just released.
-pub fn readme(text: &str, name: &str, version: &Version) -> String {
+/// The README with every `name@X.Y.Z` pin below `version`, the one just released, set to it. A pin that is already at
+/// or above it stays: an older release's bump, written after a newer one's merged, never lowers one.
+///
+/// # Errors
+///
+/// When the result would be more than a bump, such as when `version` isn't X.Y.Z.
+pub fn readme(text: &str, name: &str, version: &Version) -> Result<String, Error> {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for pin in scope::pins(text, name) {
         out.push_str(&text[last..pin.start]);
-        out.push_str(&version.to_string());
+        let old = &text[pin.clone()];
+        match Version::parse(old) {
+            Ok(old) if old < *version => out.push_str(&version.to_string()),
+            _ => out.push_str(old),
+        }
         last = pin.end;
     }
     out.push_str(&text[last..]);
-    out
+    if !scope::readme_ok(text, &out, name) {
+        return Err(Error(format!("can't move the README's {name} pins up to {version}")));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -201,12 +213,29 @@ mod tests {
     fn the_readme_pins_the_release() {
         let text = "cargo binstall my-tool@0.3.0\n`my-tool@0.3.0`, other-my-tool@0.1.0, my-tool@0.3.0-rc.1\n";
         assert_eq!(
-            readme(text, "my-tool", &v("0.4.0")),
+            readme(text, "my-tool", &v("0.4.0")).unwrap(),
             "cargo binstall my-tool@0.4.0\n`my-tool@0.4.0`, other-my-tool@0.1.0, my-tool@0.3.0-rc.1\n"
         );
     }
 
-    /// The bump's result is above both inputs and never the release, and the files it writes pass `scope`.
+    /// An older release's bump, written again after a newer one's merged: tinkworks/release-plan#48.
+    #[test]
+    fn a_readme_pin_never_goes_down() {
+        let text = "cargo binstall my-tool@0.5.0\nmy-tool@0.3.0 and my-tool@0.4.0\n";
+        assert_eq!(readme(text, "my-tool", &v("0.4.0")).unwrap(), "cargo binstall my-tool@0.5.0\nmy-tool@0.4.0 and my-tool@0.4.0\n");
+        assert_eq!(readme(text, "my-tool", &v("0.3.0")).unwrap(), text);
+        // A pin that isn't a version semver reads stays as it is.
+        assert_eq!(readme("my-tool@01.0.0\n", "my-tool", &v("0.4.0")).unwrap(), "my-tool@01.0.0\n");
+    }
+
+    #[test]
+    fn a_readme_edit_that_isnt_a_bump_is_an_error() {
+        assert!(readme("cargo binstall my-tool@0.3.0\n", "my-tool", &v("0.4.0-rc.1")).is_err());
+        assert!(readme("cargo binstall my-tool@0.3.0\n", "my-tool", &v("0.4.0+build")).is_err());
+    }
+
+    /// The bump's result is above both inputs and never the release, README pins never go down, and the files it writes
+    /// pass `scope`.
     #[test]
     fn a_bump_is_above_both_and_passes_scope() {
         let mut rng = crate::model::Rng::new(7);
@@ -218,9 +247,11 @@ mod tests {
             assert_ne!(next, released);
 
             let old = [MANIFEST.replace("{}", &main.to_string()), LOCK.replace("{}", &main.to_string())];
-            let pin = format!("cargo install my-tool@{main}\n");
+            let pinned = version();
+            let pin = format!("cargo install my-tool@{pinned}\n");
             let new = [manifest(&old[0], &next).unwrap(), lockfile(&old[1], "my-tool", &next).unwrap()];
-            let new_pin = readme(&pin, "my-tool", &released);
+            let new_pin = readme(&pin, "my-tool", &released).unwrap();
+            assert_eq!(new_pin, format!("cargo install my-tool@{}\n", pinned.clone().max(released.clone())), "pins only go up");
             let mut changes: Vec<Change> = ["Cargo.toml", "Cargo.lock"]
                 .iter()
                 .zip(old.iter().zip(&new))
@@ -234,7 +265,7 @@ mod tests {
                     new: n.clone(),
                 })
                 .collect();
-            if released > main {
+            if new_pin != pin {
                 changes.push(Change {
                     status: 'M',
                     path: "README.md".into(),
@@ -245,7 +276,7 @@ mod tests {
                 });
             }
             if !changes.is_empty() {
-                assert_eq!(why_not(&changes, Some("my-tool")), None, "{main} {released}");
+                assert_eq!(why_not(&changes, Some("my-tool"), None), None, "{main} {released}");
             }
         }
     }
