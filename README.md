@@ -78,13 +78,105 @@ It isn't part of `check`, which runs on every pull request, including before a v
 `check` compares the exact versions the workspace pins its own crates to (`[workspace.dependencies]` with a `path` and a
 `version`), and any other manifests you name. With neither, there is nothing to check, and that is an error.
 
+## Release from green
+
+A release dispatched by hand from `main` tags C, the newest `main` commit whose own CI run passed, as it is, under a
+lock; then a pull request moves `main` past it ([tinkworks/rust-build#255](https://github.com/tinkworks/rust-build/issues/255)).
+The workflow reads GitHub and writes to it; these four commands make its decisions, offline, and print `key=value` lines.
+
+| Command | Decides | Prints |
+| --- | --- | --- |
+| `lock` | What to do about a release that holds the lock | `action=continue\|delete\|rerun-failed\|rerun-bump\|refuse`, `why=` |
+| `pick` | Which commit to release | `mode=release\|wait\|refuse`, `why=`, `c=`, `version=`, `tag=`, `behind=`, `hours=`, `left-out=` |
+| `bump` | The version `main` moves to, written into the files | `version=`, `changed=` |
+| `scope` | Whether a diff only moves versions | `only=true\|false`, `why=` |
+
+### lock
+
+```bash
+release-plan lock --run "$GITHUB_RUN_ID" --owner 1234 --owner-status failure --tagged true --held 0.4.0
+```
+
+The lock is a commit of its own, a child of C whose message names the run that made it: `--owner` is that run's id,
+`none` without a lock, `unknown` for one that names no run. `--owner-status` is `running` (queued or in progress:
+a run whose runner died is still running until GitHub says it isn't), `success`, `failure`, `cancelled` or `unknown`
+(it can't be read). `--tagged` says whether the tag of the version at the lock's C exists, on C or its pin child.
+`--main-past` says whether `main`'s version is above it, or `--held <version>` compares it with `Cargo.toml`'s.
+
+| The lock | `action` |
+| --- | --- |
+| None, or this run's own (C is its parent) | `continue` |
+| A run that hasn't finished, can't be read, or none named | `refuse` |
+| A finished run that didn't tag | `delete` (compare-and-set), then `continue` |
+| A run that tagged and failed | `rerun-failed`: re-run its failed jobs, and release nothing now |
+| A run that succeeded, and `main` is past its version | `delete` |
+| A run that succeeded, and `main` isn't past it | `rerun-bump`: write its bump pull request again, and release nothing now |
+
+A fact the case needs and doesn't have is an error that names it. One it doesn't need may be left out.
+
+### pick
+
+```bash
+release-plan pick --commits commits.txt --highest 0.4.0 [--max-commits 10] [--max-hours 24] [--override <reason>] [--require <sha>]
+```
+
+`--commits` lists `main`'s first-parent commits, the tip first, one a line: the SHA, the commit time in seconds since
+1970, and the verdict of that commit's own CI push run, its latest attempt (`success`, `failure`, `cancelled`,
+`pending` or `none`). `-` reads them from stdin. `--highest` is the highest version that has a tag, or `none`.
+
+```text
+0f3c…  1765700000  failure
+9a1d…  1765690000  success
+```
+
+- A pending tip means `wait`: it may become C.
+- Only a commit's own green run counts.
+- C more than `--max-commits` commits or `--max-hours` hours behind the tip is refused, unless `--override` says why.
+- `--require` takes a full SHA, such as a security fix's, that has to be C or older among the commits listed.
+- C's version, read from its `Cargo.toml` with git, has to be above `--highest`. Under the lock, run `pick` again on
+  C's line alone with the tags read then: a release that went out meanwhile refuses this one.
+
+`left-out` lists the commits newer than C, which this release doesn't contain.
+
+### bump
+
+```bash
+release-plan bump --released 0.4.0
+```
+
+After `v0.4.0` is out, it sets `main`'s version to the higher of its own and `0.4.1`, so a version a pull request
+raised meanwhile is kept, in `Cargo.toml` (`workspace.package.version` or `package.version`) and in the package's own
+entry in `Cargo.lock`, and sets the README's `name@X.Y.Z` pins to `0.4.0`. A file that isn't there is skipped.
+`changed` lists what it wrote; empty means `main` carries it all already. The version is read from the parsed TOML and
+edited only on its own `version = "…"` line; what can't be written so, or would be more than a bump by `scope`'s rules,
+is an error, and then nothing is written.
+
+### scope
+
+```bash
+release-plan scope --base HEAD^1 --head HEAD
+```
+
+The bump pull request is judged by its own diff, so a red `main` can't hold the lock. It is only a bump when every
+change is one of these, paths from the top of the repository:
+
+- `Cargo.toml`: `package.version` or `workspace.package.version` goes up to an X.Y.Z version. Read as TOML, every other
+  key is equal, and the only lines that differ are those versions' own.
+- `Cargo.lock`: the package's own entry (its name, no `source`) goes up to an X.Y.Z version on its own line; every
+  other entry and key is equal.
+- `README.md`: lines that differ only in the package's `name@X.Y.Z` pins, each going up.
+- `binary.json`, `CHANGELOG.md` and `changelog.d/*.md`: anything.
+
+No file may change its mode, and none added or changed may be a symbolic link. Anything else, nothing at all included,
+is `only=false`, and CI runs in full.
+
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Decided, or the versions agree |
+| 0 | Decided, or the versions agree; also `refuse`, `wait` and `only=false` |
 | 1 | `check`: the versions disagree |
-| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare |
+| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge
@@ -97,6 +189,7 @@ release-plan = { version = "0.3", default-features = false }
 ```
 
 `decide` takes the facts and returns the mode and the reason, and `manifest::version` reads a `Cargo.toml`'s text.
+`lock::decide`, `pick::decide`, `bump` and `scope::why_not` are the release from green.
 Neither runs git nor reads files: gathering the facts is the caller's. Without the default features it needs only
 `semver` and `toml`. [The docs](https://docs.rs/release-plan) have an example.
 

@@ -8,6 +8,8 @@ Decides what a push, tag or pull request would release, before anything builds.
 - `src/decide.rs`: the decision, from an event to `release`, `dry-run` or `skip`. No git, files or clock.
 - `src/changelog.rs`: whether a changelog has an entry for a version. No files.
 - `src/manifest.rs`: versions in `Cargo.toml`.
+- `src/lock.rs`, `src/pick.rs`, `src/bump.rs`, `src/scope.rs`: the release from green, each a decision from facts and
+  text. `src/model.rs` drives `lock` and `pick` through random sequences against the invariants (tests only).
 - `src/main.rs`: the commands, a user of the library, and all that clap and anyhow are for. Gathers the facts from git.
 
 A wrong release can't be fixed forward. If a fact is missing, exit 2 and say which; never guess. Every rule in

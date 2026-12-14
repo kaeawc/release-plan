@@ -6,6 +6,10 @@
 //! The caller gathers the facts, and a wrong one can release by mistake. One that you don't have is `None` or an error,
 //! never a guess.
 //!
+//! A release from green, dispatched by hand, is decided in steps: [`lock`] says what to do about a release that holds
+//! the lock, [`pick`] which commit to release, [`bump`] what the pull request after it writes, and [`scope`] whether a
+//! pull request only moves versions.
+//!
 //! Manifests, changelogs and tags can come from strangers. The work grows in proportion to their length, so limit that for
 //! a changelog; [`manifest`] has limits of its own. A reason or an error can repeat a tag or a path from the event.
 //!
@@ -30,9 +34,15 @@
 #![warn(missing_docs)]
 #![warn(clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
+pub mod bump;
 mod changelog;
 mod decide;
+pub mod lock;
 pub mod manifest;
+#[cfg(test)]
+mod model;
+pub mod pick;
+pub mod scope;
 
 pub use decide::{Changelog, Decision, Event, Mode, Policy, decide};
 pub use semver::Version;

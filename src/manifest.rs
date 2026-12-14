@@ -17,8 +17,13 @@ const MAX_VERSION: usize = 255;
 const MAX_DEPTH: usize = 32;
 
 fn parse(text: &str) -> Result<Table, Error> {
-    if text.len() > MAX_BYTES {
-        return Err(Error(format!("the manifest has {} bytes, and at most {MAX_BYTES} are read", text.len())));
+    parse_at_most(text, MAX_BYTES)
+}
+
+/// [`parse`] with another size limit: a `Cargo.lock` can be larger than any manifest.
+pub(crate) fn parse_at_most(text: &str, max_bytes: usize) -> Result<Table, Error> {
+    if text.len() > max_bytes {
+        return Err(Error(format!("the manifest has {} bytes, and at most {max_bytes} are read", text.len())));
     }
     if too_deep(text) {
         return Err(Error(format!("the manifest has values nested more than {MAX_DEPTH} deep")));
