@@ -6,8 +6,10 @@
 //! run asks `lock`, then `pick`, takes the lock, checks C again under it with `pick`, builds, tags, publishes and opens
 //! the bump pull request. Every job after the one that takes the lock asks `lock` first, and goes on only when it
 //! answers `continue` for a lock that is there: the model never checks the owner itself, so a `lock` that lets another
-//! run through breaks the invariants below. Any job can fail (its cleanup deletes the run's own lock unless the run made
-//! its tag), its runner can die (no cleanup), and a person can re-run a failed job. Bump pull requests, one a release and
+//! run through breaks the invariants below. The tag is annotated with the run that made it, and that is the only way a
+//! run, or `lock`, knows who tagged: pushing the tag and the tag job passing are two steps, and a job can fail or its
+//! runner die between them. Any job can fail (its cleanup deletes the run's own lock unless its version has a tag, by
+//! whichever run, and main isn't past it), its runner can die (no cleanup), and a person can re-run a failed job. Bump pull requests, one a release and
 //! several open at once, merge in any order and at any time, written against `main` as it is then: its version from
 //! `bump::next_version`, its files from `bump::manifest` and `bump::readme`. A person can close one unmerged. Not
 //! modeled: changelog fragments, the pin child, more than one CI workflow.
@@ -101,8 +103,6 @@ struct Run {
     reruns: u32,
     /// `lock` let it go on at its last step past the lock.
     cleared: bool,
-    /// It made its tag. A run knows this of itself: a re-run keeps the jobs that passed.
-    tagged: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -127,7 +127,8 @@ struct World {
     now: i64,
     runs: Vec<Run>,
     lock: Option<Lock>,
-    tags: Vec<(Version, usize)>,
+    /// Each tag: its version, the commit it is on, and the run its annotation names.
+    tags: Vec<(Version, usize, u64)>,
     /// The open bump pull requests: the releases they follow.
     bumps: Vec<Version>,
     bumped: Vec<Version>,
@@ -168,15 +169,12 @@ impl World {
     }
 
     fn highest(&self) -> Option<Version> {
-        self.tags.iter().map(|(v, _)| v.clone()).max()
+        self.tags.iter().map(|(v, _, _)| v.clone()).max()
     }
 
-    fn tagged_at(&self, c: usize) -> bool {
-        self.tags.iter().any(|(v, at)| *at == c && *v == self.main[c].version)
-    }
-
-    fn tag_of(&self, version: &Version) -> Option<usize> {
-        self.tags.iter().find(|(v, _)| v == version).map(|(_, at)| *at)
+    /// The commit `version`'s tag is on, and the run it names.
+    fn tag_of(&self, version: &Version) -> Option<(usize, u64)> {
+        self.tags.iter().find(|(v, _, _)| v == version).map(|(_, at, run)| (*at, *run))
     }
 
     fn pick(&self, commits: &[Commit], require: Option<&str>) -> pick::Pick {
@@ -193,7 +191,7 @@ impl World {
     /// What `lock` is told about the lock, as the workflow reads it.
     fn lock_facts(&self, run: u64) -> lock::Facts {
         let Some(l) = self.lock else {
-            return lock::Facts { run, owner: Owner::Nobody, status: None, tagged: None, main_past: None };
+            return lock::Facts { run, owner: Owner::Nobody, status: None, tag: None, main_past: None };
         };
         let owner = self.runs.iter().find(|r| r.id == l.owner).unwrap();
         let status = match owner.life {
@@ -206,20 +204,22 @@ impl World {
             run,
             owner: Owner::Run(l.owner),
             status: Some(status),
-            tagged: Some(self.tagged_at(l.c)),
+            tag: Some(self.tag_of(held).map_or(lock::Tag::Missing, |(_, run)| lock::Tag::Run(run))),
             main_past: Some(self.tip().version > *held),
         }
     }
 
-    /// A job's cleanup: the run's own lock goes, unless the run made its tag. One that another run made doesn't count:
-    /// a run that locked a C released meanwhile has nothing to finish.
+    /// A job's cleanup: the run's own lock goes, unless its version has a tag and main isn't past it. Whoever made the
+    /// tag: the run can't know it did, since it may have pushed the tag and failed before its job passed.
     fn cleanup(&mut self, i: usize) {
         let r = &self.runs[i];
         if let (true, Some(l)) = (r.phase.after_lock(), self.lock)
             && l.owner == r.id
-            && !r.tagged
         {
-            self.lock = None;
+            let held = &self.main[l.c].version;
+            if self.tag_of(held).is_none() || self.tip().version > *held {
+                self.lock = None;
+            }
         }
     }
 
@@ -309,9 +309,9 @@ impl World {
             }
             Phase::Check => {
                 let c = r.c.unwrap();
-                // Our own tag at C, in a run that held the lock already, is done; otherwise C's line alone, picked again
-                // against the tags as they are now. A tag at C that this run didn't make is another release's.
-                let ok = if r.resumed && r.tagged && self.tagged_at(c) {
+                // A tag at C that names this run, which held the lock already, is done; otherwise C's line alone, picked
+                // again against the tags as they are now. A tag that names another run is another release's.
+                let ok = if r.resumed && self.tag_of(&self.main[c].version) == Some((c, r.id)) {
                     true
                 } else {
                     let m = &self.main[c];
@@ -333,17 +333,24 @@ impl World {
             Phase::Tag => {
                 let c = r.c.unwrap();
                 let version = self.main[c].version.clone();
+                // Two steps: the push, then the job passing. Between them the job can fail or its runner die, and its
+                // re-run finds the tag that names its run.
                 match self.tag_of(&version) {
-                    Some(at) if at == c && r.tagged => set(self, Phase::Publish),
-                    // The check under the lock refuses a version that has a tag, so no run gets here with one.
-                    Some(at) => panic!("TAG_ONCE: run {} would tag v{version} at c{c}, tagged at c{at} already\n{}", r.id, self.trace()),
+                    Some((at, run)) if at == c && run == r.id => {
+                        self.log.push(format!("run {}'s tag job passes", r.id));
+                        set(self, Phase::Publish);
+                    }
+                    // The check under the lock refuses a version that has a tag, so no run gets here with another's.
+                    Some((at, run)) => panic!(
+                        "TAG_ONCE: run {} would tag v{version} at c{c}, tagged at c{at} by run {run} already\n{}",
+                        r.id,
+                        self.trace()
+                    ),
                     None => {
                         self.effect(i, "tags");
                         assert_eq!(self.main[c].ci, Status::Success, "TAG_GREEN\n{}", self.trace());
-                        self.tags.push((version.clone(), c));
-                        self.runs[i].tagged = true;
+                        self.tags.push((version.clone(), c, r.id));
                         self.log.push(format!("run {} tags v{version} at c{c}", r.id));
-                        set(self, Phase::Publish);
                     }
                 }
             }
@@ -405,9 +412,9 @@ impl World {
     }
 
     fn check(&self) {
-        let versions: Vec<&Version> = self.tags.iter().map(|(v, _)| v).collect();
+        let versions: Vec<&Version> = self.tags.iter().map(|(v, _, _)| v).collect();
         assert!(versions.windows(2).all(|w| w[0] < w[1]), "TAG_ORDER: {versions:?}\n{}", self.trace());
-        for (v, c) in &self.tags {
+        for (v, c, _) in &self.tags {
             assert_eq!(self.main[*c].ci, Status::Success, "TAG_GREEN: v{v}\n{}", self.trace());
         }
         assert!(self.main.windows(2).all(|w| w[0].version <= w[1].version), "MAIN_MONOTONE\n{}", self.trace());
@@ -425,7 +432,7 @@ impl World {
     }
 
     fn goal(&self) -> bool {
-        self.lock.is_none() && self.tags.iter().all(|(v, _)| *v < self.tip().version)
+        self.lock.is_none() && self.tags.iter().all(|(v, _, _)| *v < self.tip().version)
     }
 
     fn trace(&self) -> String {
@@ -435,16 +442,7 @@ impl World {
     fn dispatch(&mut self) {
         let id = self.runs.len() as u64 + 1;
         self.log.push(format!("dispatch run {id}"));
-        self.runs.push(Run {
-            id,
-            phase: Phase::Start,
-            life: Life::Active,
-            c: None,
-            resumed: false,
-            reruns: 1,
-            cleared: false,
-            tagged: false,
-        });
+        self.runs.push(Run { id, phase: Phase::Start, life: Life::Active, c: None, resumed: false, reruns: 1, cleared: false });
     }
 
     /// One random event. False if it couldn't happen.
@@ -600,7 +598,7 @@ fn a_release_goes_out_and_main_moves_past_it() {
         assert!(w.step(0));
         w.check();
     }
-    assert_eq!(w.tags, [(Version::new(0, 4, 0), 0)]);
+    assert_eq!(w.tags, [(Version::new(0, 4, 0), 0, 1)]);
     assert!(w.lock.is_some(), "held until main is past the release");
     w.merge_bump(0);
     assert_eq!(w.tip().version, Version::new(0, 4, 1));
@@ -621,7 +619,7 @@ fn a_stale_pick_is_refused_under_the_lock() {
         assert!(w.step(1));
         w.check();
     }
-    assert_eq!(w.tags, [(Version::new(0, 5, 0), 1)]);
+    assert_eq!(w.tags, [(Version::new(0, 5, 0), 1, 2)]);
     w.merge_bump(0);
     w.dispatch();
     assert!(w.step(2), "a dispatch deletes the finished release's lock");
@@ -630,39 +628,100 @@ fn a_stale_pick_is_refused_under_the_lock() {
         assert!(w.step(0));
         w.check();
     }
-    assert_eq!(w.tags, [(Version::new(0, 5, 0), 1)], "v0.4.0 is never tagged after v0.5.0");
+    assert_eq!(w.tags, [(Version::new(0, 5, 0), 1, 2)], "v0.4.0 is never tagged after v0.5.0");
     assert!(w.lock.is_none(), "the refused run deleted its own lock");
 }
 
 /// Found by the model once it counted publishes: a run that locked a C another run released meanwhile, and died in
-/// its check, is re-run by `rerun-failed` (C's tag exists). It must not take that tag for its own and publish again.
+/// its check. C's tag names the other run, so it is never taken for the dead run's own: with main past it, the next
+/// dispatch deletes the lock; re-run by hand, the dead run refuses under the lock and publishes nothing.
 #[test]
 fn a_tag_another_run_made_is_not_taken_for_ours() {
-    let mut w = World::new();
-    w.dispatch();
-    assert!(w.step(0) && w.step(0));
-    assert_eq!(w.runs[0].phase, Phase::Lock, "picked c0, not locked yet");
-    w.dispatch();
-    while w.runs[1].life == Life::Active {
-        assert!(w.step(1));
-        w.check();
-    }
-    assert_eq!(w.tags, [(Version::new(0, 4, 0), 0)]);
-    w.merge_bump(0);
-    w.dispatch();
-    assert!(w.step(2), "a dispatch deletes the finished release's lock");
-    assert!(w.lock.is_none());
-    assert!(w.step(0) && w.lock.is_some_and(|l| l.owner == 1), "run 1 locks c0, released by run 2");
-    w.runs[0].life = Life::Dead;
+    let stale = || {
+        let mut w = World::new();
+        w.dispatch();
+        assert!(w.step(0) && w.step(0));
+        assert_eq!(w.runs[0].phase, Phase::Lock, "picked c0, not locked yet");
+        w.dispatch();
+        while w.runs[1].life == Life::Active {
+            assert!(w.step(1));
+            w.check();
+        }
+        assert_eq!(w.tags, [(Version::new(0, 4, 0), 0, 2)]);
+        w.merge_bump(0);
+        w.main[1].ci = Status::Failure;
+        w.dispatch();
+        assert!(w.step(2), "a dispatch deletes the finished release's lock");
+        assert!(w.lock.is_none());
+        assert!(w.step(0) && w.lock.is_some_and(|l| l.owner == 1), "run 1 locks c0, released by run 2");
+        w.runs[0].life = Life::Dead;
+        w
+    };
+    let mut w = stale();
     w.dispatch();
     assert!(w.step(3));
-    assert_eq!(w.runs[0].life, Life::Active, "rerun-failed: C's tag exists");
+    assert_eq!(w.runs[0].life, Life::Dead, "not re-run: the tag names run 2");
+    assert!(w.lock.is_none(), "deleted: main is past v0.4.0");
+
+    let mut w = stale();
+    w.runs[0].life = Life::Failed;
+    w.activate(0, Phase::Start);
     while w.runs[0].life == Life::Active {
         assert!(w.step(0));
         w.check();
     }
     assert_eq!(w.published, [(Version::new(0, 4, 0), 2)], "published once, by the run that tagged it");
-    assert!(w.lock.is_none(), "the refused run deleted its own lock");
+    assert!(w.lock.is_none(), "the refused run deleted its own lock: main is past v0.4.0");
+}
+
+/// Runs `i` until it has pushed its tag, its tag job not passed yet.
+fn up_to_the_tag_push(w: &mut World, i: usize) {
+    while w.tags.is_empty() {
+        assert!(w.step(i));
+        w.check();
+    }
+    assert_eq!(w.runs[i].phase, Phase::Tag, "pushed, the job not passed");
+}
+
+/// Finishes the release once `lock` re-runs the owner, then checks it went out once and main moved past it.
+fn finish(w: &mut World) {
+    let id = w.runs.len();
+    w.dispatch();
+    assert!(w.step(id));
+    assert_eq!(w.runs[0].life, Life::Active, "rerun-failed: the tag names run 1\n{}", w.trace());
+    while w.runs[0].life == Life::Active {
+        assert!(w.step(0));
+        w.check();
+    }
+    assert_eq!(w.published, [(Version::new(0, 4, 0), 1)]);
+    assert_eq!(w.bumps, [Version::new(0, 4, 0)]);
+    assert!(w.drain(), "{}", w.trace());
+    assert_eq!(w.tip().version, Version::new(0, 4, 1));
+}
+
+/// The tag job pushes the tag and fails before it passes (tinkworks/release-plan#49). Its cleanup keeps the lock: the
+/// tag is there and main isn't past it. Deleted, v0.4.0 would stay tagged, never published or bumped, and every later
+/// dispatch would refuse it as not above the highest tag.
+#[test]
+fn a_tag_job_that_fails_after_its_push_keeps_the_lock() {
+    let mut w = World::new();
+    w.dispatch();
+    up_to_the_tag_push(&mut w, 0);
+    w.runs[0].life = Life::Failed;
+    w.cleanup(0);
+    assert!(w.lock.is_some_and(|l| l.owner == 1), "kept: v0.4.0 is tagged and main isn't past it");
+    finish(&mut w);
+}
+
+/// The tag job's runner dies after the push (tinkworks/release-plan#49): its re-run finds the tag that names its run,
+/// and goes on instead of tagging again.
+#[test]
+fn a_tag_job_whose_runner_dies_after_its_push_finishes_on_a_rerun() {
+    let mut w = World::new();
+    w.dispatch();
+    up_to_the_tag_push(&mut w, 0);
+    w.runs[0].life = Life::Dead;
+    finish(&mut w);
 }
 
 /// Two bump pull requests open at once, the older release's merging last: README pins don't go down
@@ -682,7 +741,7 @@ fn an_older_bump_merging_last_keeps_the_newer_pins() {
     w.main[1].ci = Status::Success;
     w.dispatch();
     release(&mut w, 1);
-    assert_eq!(w.tags, [(Version::new(0, 4, 0), 0), (Version::new(0, 5, 0), 1)]);
+    assert_eq!(w.tags, [(Version::new(0, 4, 0), 0, 1), (Version::new(0, 5, 0), 1, 2)]);
     assert_eq!(w.bumps, [Version::new(0, 4, 0), Version::new(0, 5, 0)]);
     w.merge_bump(1);
     w.check();

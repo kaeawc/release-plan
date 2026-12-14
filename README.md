@@ -94,7 +94,7 @@ The workflow reads GitHub and writes to it; these four commands make its decisio
 ### lock
 
 ```bash
-release-plan lock --run "$GITHUB_RUN_ID" --owner 1234 --owner-status failure --tagged true --held 0.4.0
+release-plan lock --run "$GITHUB_RUN_ID" --owner 1234 --owner-status failure --tag-run 1234 --held 0.4.0
 ```
 
 The lock is a commit of its own, a child of C whose message names the run that made it: `--owner` is that run's id,
@@ -107,19 +107,36 @@ its conclusion once it is `completed`, or `unknown` when it can't be read:
 - Finished other than with success, all taken as failed: `failure`, `cancelled`, `timed_out`, `startup_failure`,
   `neutral`, `skipped`, `stale`, `action_required`.
 
-Anything else is an error. `--tagged` says whether the tag of the version at the lock's C exists, on C or its pin child.
-`--main-past` says whether `main`'s version is above it, or `--held <version>` compares it with `Cargo.toml`'s.
+Anything else is an error. `--main-past` says whether `main`'s version is above the version at the lock's C, or
+`--held <version>` compares it with `Cargo.toml`'s.
+
+The release's tag must be annotated, and its message must name the run that made it, as the lock's does
+(`git tag -a v0.4.0 -m "release: run $GITHUB_RUN_ID"`). On GitHub, pushing a tag and its job passing are two steps: a
+job can fail, or its runner die, between them, so a run never knows from its own jobs whether it tagged; only the tag
+says. `--tag-run` is the run the tag of the version at the lock's C names: a run id, `none` when there is no such tag,
+or `unknown` when the tag names no run (a lightweight tag, or one made by hand).
 
 | The lock | `action` |
 | --- | --- |
 | None, or this run's own (C is its parent) | `continue` |
 | A run that hasn't finished, can't be read, or none named | `refuse` |
-| A finished run that didn't tag | `delete` (compare-and-set), then `continue` |
-| A run that tagged and failed | `rerun-failed`: re-run its failed jobs, and release nothing now |
-| A run that succeeded, and `main` is past its version | `delete` |
-| A run that succeeded, and `main` isn't past it | `rerun-bump`: write its bump pull request again, and release nothing now |
+| A finished run, and its version has no tag | `delete` (compare-and-set), then `continue` |
+| A finished run, and the tag names no run | `refuse`: a person finishes that release, then deletes the lock |
+| A finished run, the tag names another run, and `main` isn't past the version | `refuse`, the same |
+| A finished run, the tag names another run, and `main` is past the version | `delete` |
+| A run the tag names, and it failed | `rerun-failed`: re-run its failed jobs, and release nothing now |
+| A run the tag names, it succeeded, and `main` is past its version | `delete` |
+| A run the tag names, it succeeded, and `main` isn't past it | `rerun-bump`: write its bump pull request again, and release nothing now |
 
 A fact the case needs and doesn't have is an error that names it. One it doesn't need may be left out.
+
+The workflow keeps to these rules, which `lock` relies on:
+
+- A job's cleanup deletes the run's own lock (compare-and-set) only when its version has no tag, or `main` is past
+  that version. A tag there, whoever made it, keeps the lock: a run whose tag job pushed and then failed has a release
+  to finish, and without the lock nothing would ever publish or bump it.
+- A re-run tag job, and the check under the lock in a run that holds it already, take the version's tag as done only
+  when it names their own run. A tag that names another run, or none, stops the run.
 
 ### pick
 
@@ -174,13 +191,15 @@ change is one of these, paths from the top of the repository:
 - `Cargo.lock`: the package's own entry (its name, no `source`) goes up to an X.Y.Z version on its own line; every
   other entry and key is equal.
 - `README.md`: lines that differ only in the package's `name@X.Y.Z` pins, each going up.
-- `binary.json`: added or changed to exactly the copy `--binary-json <rev>:<path>` names, such as the release tag's
-  (`v0.4.0:binary.json`). A tool may read it to choose which binary to download and run, so without the option any
-  change to it is `only=false`. The copy is read even when the diff doesn't touch `binary.json`, and one that can't be
-  read is an error.
+- `binary.json`: added or changed to exactly the copy `--binary-json <rev>:<path>` names, byte for byte. A tool may
+  read it to choose which binary to download and run, so without the option any change to it is `only=false`. The copy
+  is read even when the diff doesn't touch `binary.json`, and one that can't be read, or isn't UTF-8, is an error.
+  Name the released tag (`v0.4.0:binary.json`), never `HEAD`, the pull request's branch or the index (`:binary.json`):
+  a copy from what is being judged always equals itself.
 - `CHANGELOG.md` and `changelog.d/*.md`: anything.
 
-No file may change its mode, and none added or changed may be a symbolic link. Anything else, nothing at all included,
+No file may change its mode, and none added or changed may be a symbolic link. A file it reads that isn't UTF-8 is
+`only=false`. Anything else, nothing at all included,
 is `only=false`, and CI runs in full.
 
 ## Exit codes

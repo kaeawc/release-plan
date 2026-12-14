@@ -2,8 +2,11 @@
 //! clock.
 //!
 //! The lock is a commit of its own, a child of C whose message names the run that made it. A run deletes only its own
-//! lock (compare-and-set). A run that finished without tagging leaves a lock nobody needs; one that tagged and failed
-//! has a release to finish; one whose release is out holds it until `main` carries a version above that release.
+//! lock (compare-and-set). The release tag is annotated, and its message names the run that made it too: whether a run
+//! tagged is read from the tag, never from the run, since a tag push and its job passing are two steps on GitHub. A run
+//! that finished with no tag for its version leaves a lock nobody needs; one whose tag names it and that failed has a
+//! release to finish; one whose release is out holds it until `main` carries a version above that release. A tag that
+//! names no run needs a person; one that names another run than the lock's too, until `main` is past it.
 
 use std::fmt;
 
@@ -18,6 +21,17 @@ pub enum Owner {
     Run(u64),
     /// The branch is there, but its commit isn't a lock that names a run.
     Unknown,
+}
+
+/// The tag of the version at the lock's C: whether it exists, and the run its annotation names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tag {
+    /// There is no tag for that version.
+    Missing,
+    /// The tag names the release run with this id.
+    Run(u64),
+    /// The tag is there, but names no run: lightweight, or made by hand.
+    Unnamed,
 }
 
 /// The state of the run that holds the lock.
@@ -68,8 +82,8 @@ pub struct Facts {
     pub owner: Owner,
     /// The owner run's state.
     pub status: Option<RunStatus>,
-    /// Whether the tag of the version at the lock's C exists, on C or its pin child.
-    pub tagged: Option<bool>,
+    /// The tag of the version at the lock's C, and the run it names.
+    pub tag: Option<Tag>,
     /// Whether `main`'s version is above that version.
     pub main_past: Option<bool>,
 }
@@ -147,28 +161,49 @@ pub fn decide(facts: &Facts) -> Result<Answer, Error> {
         }
         RunStatus::Success | RunStatus::Failure => {}
     }
-    if !need(facts.tagged, "--tagged")? {
-        return answer(Action::Delete, format!("release run {owner} finished without tagging its version"));
+    let past = || need(facts.main_past, "--main-past");
+    match need(facts.tag, "--tag-run")? {
+        Tag::Missing => answer(Action::Delete, format!("release run {owner} finished, and its version has no tag")),
+        Tag::Unnamed => answer(
+            Action::Refuse,
+            format!(
+                "release run {owner} holds the lock, and its version's tag names no run: finish that release by hand, then delete the lock"
+            ),
+        ),
+        Tag::Run(tagger) if tagger != owner && past()? => answer(
+            Action::Delete,
+            format!("release run {tagger} put out the version release run {owner} locked, and main carries a version above it"),
+        ),
+        Tag::Run(tagger) if tagger != owner => answer(
+            Action::Refuse,
+            format!(
+                "release run {owner} holds the lock, but run {tagger} made its version's tag: finish that release by hand, then delete the lock"
+            ),
+        ),
+        Tag::Run(_) if facts.status == Some(RunStatus::Failure) => {
+            answer(Action::RerunFailed, format!("release run {owner} tagged its version and then failed: finish it first"))
+        }
+        Tag::Run(_) if past()? => {
+            answer(Action::Delete, format!("release run {owner}'s version is out, and main carries a version above it"))
+        }
+        Tag::Run(_) => answer(
+            Action::RerunBump,
+            format!("release run {owner}'s version is out, and main doesn't carry a version above it yet: merge its bump"),
+        ),
     }
-    if facts.status == Some(RunStatus::Failure) {
-        return answer(Action::RerunFailed, format!("release run {owner} tagged its version and then failed: finish it first"));
-    }
-    if need(facts.main_past, "--main-past")? {
-        return answer(Action::Delete, format!("release run {owner}'s version is out, and main carries a version above it"));
-    }
-    answer(
-        Action::RerunBump,
-        format!("release run {owner}'s version is out, and main doesn't carry a version above it yet: merge its bump"),
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn facts(owner: Owner, status: Option<RunStatus>, tagged: Option<bool>, main_past: Option<bool>) -> Facts {
-        Facts { run: 7, owner, status, tagged, main_past }
+    fn facts(owner: Owner, status: Option<RunStatus>, tag: Option<Tag>, main_past: Option<bool>) -> Facts {
+        Facts { run: 7, owner, status, tag, main_past }
     }
+
+    /// Run 3, the owner in these tests, made the tag.
+    const OURS: Option<Tag> = Some(Tag::Run(3));
+    const NONE: Option<Tag> = Some(Tag::Missing);
 
     fn action(f: Facts) -> Option<Action> {
         decide(&f).ok().map(|a| a.action)
@@ -185,7 +220,7 @@ mod tests {
 
     #[test]
     fn a_run_that_hasnt_finished_is_never_taken_for_finished() {
-        for tagged in [None, Some(false), Some(true)] {
+        for tagged in [None, NONE, OURS, Some(Tag::Run(5)), Some(Tag::Unnamed)] {
             assert_eq!(action(facts(Owner::Run(3), Some(Running), tagged, Some(true))), Some(Action::Refuse));
             assert_eq!(action(facts(Owner::Run(3), Some(Unknown), tagged, Some(true))), Some(Action::Refuse));
         }
@@ -195,7 +230,7 @@ mod tests {
     fn a_finished_run_without_a_tag_loses_its_lock() {
         for status in [Success, Failure] {
             for past in [None, Some(false), Some(true)] {
-                assert_eq!(action(facts(Owner::Run(3), Some(status), Some(false), past)), Some(Action::Delete));
+                assert_eq!(action(facts(Owner::Run(3), Some(status), NONE, past)), Some(Action::Delete));
             }
         }
     }
@@ -203,18 +238,33 @@ mod tests {
     #[test]
     fn a_tagged_release_is_finished_before_another() {
         for past in [None, Some(false), Some(true)] {
-            assert_eq!(action(facts(Owner::Run(3), Some(Failure), Some(true), past)), Some(Action::RerunFailed));
+            assert_eq!(action(facts(Owner::Run(3), Some(Failure), OURS, past)), Some(Action::RerunFailed));
         }
-        assert_eq!(action(facts(Owner::Run(3), Some(Success), Some(true), Some(false))), Some(Action::RerunBump));
-        assert_eq!(action(facts(Owner::Run(3), Some(Success), Some(true), Some(true))), Some(Action::Delete));
+        assert_eq!(action(facts(Owner::Run(3), Some(Success), OURS, Some(false))), Some(Action::RerunBump));
+        assert_eq!(action(facts(Owner::Run(3), Some(Success), OURS, Some(true))), Some(Action::Delete));
+    }
+
+    /// A tag the owner didn't make, by the annotation it carries, is never finished as the owner's.
+    #[test]
+    fn a_tag_that_names_another_run_or_none_needs_a_person() {
+        for status in [Success, Failure] {
+            assert_eq!(action(facts(Owner::Run(3), Some(status), Some(Tag::Run(5)), Some(false))), Some(Action::Refuse));
+            assert_eq!(action(facts(Owner::Run(3), Some(status), Some(Tag::Run(5)), Some(true))), Some(Action::Delete));
+            for past in [None, Some(false), Some(true)] {
+                assert_eq!(action(facts(Owner::Run(3), Some(status), Some(Tag::Unnamed), past)), Some(Action::Refuse));
+            }
+        }
+        // A tag that names this run, not the owner, is another run's too.
+        assert_eq!(action(facts(Owner::Run(3), Some(Failure), Some(Tag::Run(7)), Some(false))), Some(Action::Refuse));
     }
 
     #[test]
     fn a_missing_fact_is_an_error_naming_it() {
         let err = |f| decide(&f).unwrap_err().to_string();
-        assert!(err(facts(Owner::Run(3), None, Some(true), Some(true))).contains("--owner-status"));
-        assert!(err(facts(Owner::Run(3), Some(Success), None, Some(true))).contains("--tagged"));
-        assert!(err(facts(Owner::Run(3), Some(Success), Some(true), None)).contains("--main-past"));
+        assert!(err(facts(Owner::Run(3), None, OURS, Some(true))).contains("--owner-status"));
+        assert!(err(facts(Owner::Run(3), Some(Success), None, Some(true))).contains("--tag-run"));
+        assert!(err(facts(Owner::Run(3), Some(Success), OURS, None)).contains("--main-past"));
+        assert!(err(facts(Owner::Run(3), Some(Failure), Some(Tag::Run(5)), None)).contains("--main-past"));
     }
 
     #[test]
@@ -234,7 +284,7 @@ mod tests {
 
     #[test]
     fn the_answer_is_two_lines() {
-        let text = decide(&facts(Owner::Run(3), Some(Success), Some(false), None)).unwrap().to_string();
-        assert_eq!(text, "action=delete\nwhy=release run 3 finished without tagging its version\n");
+        let text = decide(&facts(Owner::Run(3), Some(Success), NONE, None)).unwrap().to_string();
+        assert_eq!(text, "action=delete\nwhy=release run 3 finished, and its version has no tag\n");
     }
 }
