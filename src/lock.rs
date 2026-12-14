@@ -150,7 +150,28 @@ pub fn decide(facts: &Facts) -> Result<Answer, Error> {
         Owner::Run(id) if id == facts.run => return answer(Action::Continue, "this run holds the lock already: C stays".into()),
         Owner::Run(id) => id,
     };
-    match need(facts.status, "--owner-status")? {
+    finished(owner, need(facts.status, "--owner-status")?, facts.tag, facts.main_past)
+}
+
+/// Whether a job's cleanup deletes its own run's lock, the run having failed. It does what `lock` answers any other
+/// run that asks about it, so the two never disagree: deleted only when its version has no tag, or the tag names
+/// another run and `main` is past it. A tag that names this run is a release to finish (`rerun-failed`), and one that
+/// names no run needs a person.
+///
+/// # Errors
+///
+/// When a fact the case needs is `None`.
+pub fn cleanup_deletes(run: u64, tag: Option<Tag>, main_past: Option<bool>) -> Result<bool, Error> {
+    Ok(finished(run, RunStatus::Failure, tag, main_past)?.action == Action::Delete)
+}
+
+/// What to do about the lock run `owner` holds, in state `status`, asked by a run other than `owner`.
+fn finished(owner: u64, status: RunStatus, tag: Option<Tag>, main_past: Option<bool>) -> Result<Answer, Error> {
+    fn need<T>(fact: Option<T>, name: &str) -> Result<T, Error> {
+        fact.ok_or_else(|| Error(format!("another run holds the lock: {name} is needed")))
+    }
+    let answer = |action, why: String| Ok(Answer { action, why });
+    match status {
         // A runner that died leaves its run in progress for a while; that is never taken for finished.
         RunStatus::Running => return answer(Action::Refuse, format!("release run {owner} holds the lock and hasn't finished")),
         RunStatus::Unknown => {
@@ -161,8 +182,8 @@ pub fn decide(facts: &Facts) -> Result<Answer, Error> {
         }
         RunStatus::Success | RunStatus::Failure => {}
     }
-    let past = || need(facts.main_past, "--main-past");
-    match need(facts.tag, "--tag-run")? {
+    let past = || need(main_past, "--main-past");
+    match need(tag, "--tag-run")? {
         Tag::Missing => answer(Action::Delete, format!("release run {owner} finished, and its version has no tag")),
         Tag::Unnamed => answer(
             Action::Refuse,
@@ -180,7 +201,7 @@ pub fn decide(facts: &Facts) -> Result<Answer, Error> {
                 "release run {owner} holds the lock, but run {tagger} made its version's tag: finish that release by hand, then delete the lock"
             ),
         ),
-        Tag::Run(_) if facts.status == Some(RunStatus::Failure) => {
+        Tag::Run(_) if status == RunStatus::Failure => {
             answer(Action::RerunFailed, format!("release run {owner} tagged its version and then failed: finish it first"))
         }
         Tag::Run(_) if past()? => {
@@ -256,6 +277,21 @@ mod tests {
         }
         // A tag that names this run, not the owner, is another run's too.
         assert_eq!(action(facts(Owner::Run(3), Some(Failure), Some(Tag::Run(7)), Some(false))), Some(Action::Refuse));
+    }
+
+    /// A failed run's cleanup deletes its own lock exactly when `lock` tells another run to: never while a tag names it.
+    #[test]
+    fn cleanup_agrees_with_what_another_run_is_told() {
+        for tag in [Tag::Missing, Tag::Unnamed, Tag::Run(3), Tag::Run(5)] {
+            for past in [Some(false), Some(true)] {
+                let told = action(facts(Owner::Run(3), Some(Failure), Some(tag), past));
+                assert_eq!(cleanup_deletes(3, Some(tag), past).ok(), told.map(|a| a == Action::Delete), "{tag:?} {past:?}");
+            }
+        }
+        assert_eq!(cleanup_deletes(3, Some(Tag::Run(3)), Some(true)).ok(), Some(false), "own tag, main past: kept");
+        assert_eq!(cleanup_deletes(3, Some(Tag::Unnamed), Some(true)).ok(), Some(false), "hand-made tag: kept");
+        assert_eq!(cleanup_deletes(3, Some(Tag::Missing), None).ok(), Some(true));
+        assert!(cleanup_deletes(3, None, Some(true)).unwrap_err().to_string().contains("--tag-run"));
     }
 
     #[test]

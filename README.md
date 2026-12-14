@@ -132,9 +132,12 @@ A fact the case needs and doesn't have is an error that names it. One it doesn't
 
 The workflow keeps to these rules, which `lock` relies on:
 
-- A job's cleanup deletes the run's own lock (compare-and-set) only when its version has no tag, or `main` is past
-  that version. A tag there, whoever made it, keeps the lock: a run whose tag job pushed and then failed has a release
-  to finish, and without the lock nothing would ever publish or bump it.
+- A job's cleanup deletes the run's own lock (compare-and-set) only when `lock` would tell another run to: asked with
+  another run's id (`--run 0`), `--owner` its own and `--owner-status failure`, it answers `delete`. That is when its
+  version has no tag, or the tag names another run and `main` is past that version. A tag that names this run keeps the
+  lock, even with `main` past the version: a run whose tag job pushed and then failed, or whose publish job failed, has
+  a release to finish, and without the lock nothing would ever publish or bump it. A tag that names no run keeps it for
+  a person.
 - A re-run tag job, and the check under the lock in a run that holds it already, take the version's tag as done only
   when it names their own run. A tag that names another run, or none, stops the run.
 

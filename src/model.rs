@@ -8,8 +8,8 @@
 //! answers `continue` for a lock that is there: the model never checks the owner itself, so a `lock` that lets another
 //! run through breaks the invariants below. The tag is annotated with the run that made it, and that is the only way a
 //! run, or `lock`, knows who tagged: pushing the tag and the tag job passing are two steps, and a job can fail or its
-//! runner die between them. Any job can fail (its cleanup deletes the run's own lock unless its version has a tag, by
-//! whichever run, and main isn't past it), its runner can die (no cleanup), and a person can re-run a failed job. Bump pull requests, one a release and
+//! runner die between them. Any job can fail (its cleanup deletes the run's own lock only when `lock` would tell another
+//! run to), its runner can die (no cleanup), and a person can re-run a failed job. Bump pull requests, one a release and
 //! several open at once, merge in any order and at any time, written against `main` as it is then: its version from
 //! `bump::next_version`, its files from `bump::manifest` and `bump::readme`. A person can close one unmerged. Not
 //! modeled: changelog fragments, the pin child, more than one CI workflow.
@@ -19,8 +19,8 @@
 //! `lock`'s leave; no run comes to tag a version that has a tag, none is published by two runs, and tags only rise;
 //! main's version and README pins never go down, main is above every release whose bump merged, and every bump passes
 //! `scope`. After each sequence, in a hostile world (main stays red, no merges, no re-runs by hand) where the release
-//! machinery itself is fair (its steps succeed, and dispatches happen), the lock is released and main is above every
-//! tag.
+//! machinery itself is fair (its steps succeed, and dispatches happen), the lock is released, main is above every tag,
+//! and every tag is published.
 
 use semver::Version;
 
@@ -204,20 +204,30 @@ impl World {
             run,
             owner: Owner::Run(l.owner),
             status: Some(status),
-            tag: Some(self.tag_of(held).map_or(lock::Tag::Missing, |(_, run)| lock::Tag::Run(run))),
+            tag: Some(self.tag_fact(held)),
             main_past: Some(self.tip().version > *held),
         }
     }
 
-    /// A job's cleanup: the run's own lock goes, unless its version has a tag and main isn't past it. Whoever made the
-    /// tag: the run can't know it did, since it may have pushed the tag and failed before its job passed.
+    /// `version`'s tag as `lock` is told it. A hand-made tag names run 0, which no release run has.
+    fn tag_fact(&self, version: &Version) -> lock::Tag {
+        match self.tag_of(version) {
+            None => lock::Tag::Missing,
+            Some((_, 0)) => lock::Tag::Unnamed,
+            Some((_, run)) => lock::Tag::Run(run),
+        }
+    }
+
+    /// A job's cleanup: the run's own lock goes only when `lock` would tell another run to delete it. A tag that names
+    /// this run keeps it, main past the version or not: the run may have pushed the tag and failed before its job passed,
+    /// and its release isn't out until a re-run finishes it.
     fn cleanup(&mut self, i: usize) {
         let r = &self.runs[i];
         if let (true, Some(l)) = (r.phase.after_lock(), self.lock)
             && l.owner == r.id
         {
             let held = &self.main[l.c].version;
-            if self.tag_of(held).is_none() || self.tip().version > *held {
+            if lock::cleanup_deletes(r.id, Some(self.tag_fact(held)), Some(self.tip().version > *held)).unwrap() {
                 self.lock = None;
             }
         }
@@ -431,8 +441,9 @@ impl World {
         assert!(past_lock.count() <= 1, "ONE_RELEASE\n{}", self.trace());
     }
 
+    /// The lock is free, main is above every tag, and every tag is published: a tagged release is never left behind.
     fn goal(&self) -> bool {
-        self.lock.is_none() && self.tags.iter().all(|(v, _, _)| *v < self.tip().version)
+        self.lock.is_none() && self.tags.iter().all(|(v, _, _)| *v < self.tip().version && self.published.iter().any(|(p, _)| p == v))
     }
 
     fn trace(&self) -> String {
@@ -578,7 +589,11 @@ fn explore(seeds: u64, events: u64) -> (usize, usize) {
             world.check();
         }
         twice += usize::from(world.tags.len() >= 2);
-        assert!(world.drain(), "seed {seed}: the lock is never freed, or main stays at a released version\n{}", world.trace());
+        assert!(
+            world.drain(),
+            "seed {seed}: the lock is never freed, main stays at a released version, or a tag is never published\n{}",
+            world.trace()
+        );
     }
     (twice, steps)
 }
@@ -722,6 +737,57 @@ fn a_tag_job_whose_runner_dies_after_its_push_finishes_on_a_rerun() {
     up_to_the_tag_push(&mut w, 0);
     w.runs[0].life = Life::Dead;
     finish(&mut w);
+}
+
+/// The publish job fails after the tag job passed, and meanwhile a pull request raised main past the version
+/// (tinkworks/release-plan#49 review). Main being past isn't the release being out: the tag names the run, so its
+/// cleanup keeps the lock, as `lock` would, and the next dispatch re-runs it. Deleted, v0.4.0 would stay tagged and never
+/// published, and the next dispatch would release v0.5.0.
+#[test]
+fn a_tagged_release_whose_publish_fails_after_main_moved_on_keeps_the_lock() {
+    let mut w = World::new();
+    w.dispatch();
+    up_to_the_tag_push(&mut w, 0);
+    assert!(w.step(0));
+    assert_eq!(w.runs[0].phase, Phase::Publish, "the tag job passed");
+    w.commit(Version::new(0, 5, 0));
+    w.runs[0].life = Life::Failed;
+    w.cleanup(0);
+    assert!(w.lock.is_some_and(|l| l.owner == 1), "kept: the tag names run 1, and v0.4.0 isn't published");
+    w.dispatch();
+    assert!(w.step(1));
+    assert_eq!(w.runs[0].life, Life::Active, "rerun-failed: the tag names run 1\n{}", w.trace());
+    while w.runs[0].life == Life::Active {
+        assert!(w.step(0));
+        w.check();
+    }
+    assert_eq!(w.published, [(Version::new(0, 4, 0), 1)]);
+    assert!(w.drain(), "{}", w.trace());
+}
+
+/// A tag made by hand at the lock's C names no run: the owner's cleanup keeps the lock, main past it or not, and a
+/// dispatch refuses rather than deleting it. A person finishes that release.
+#[test]
+fn a_hand_made_tag_keeps_the_lock_for_a_person() {
+    for past in [false, true] {
+        let mut w = World::new();
+        w.dispatch();
+        while w.runs[0].phase != Phase::Build {
+            assert!(w.step(0));
+        }
+        w.tags.push((Version::new(0, 4, 0), 0, 0));
+        if past {
+            w.commit(Version::new(0, 5, 0));
+        }
+        w.runs[0].life = Life::Failed;
+        w.cleanup(0);
+        assert!(w.lock.is_some_and(|l| l.owner == 1), "kept: the tag names no run (past {past})");
+        w.dispatch();
+        assert!(w.step(1));
+        assert_eq!(w.runs[1].life, Life::Done, "refused");
+        assert_eq!(w.runs[0].life, Life::Failed, "not re-run");
+        assert!(w.lock.is_some_and(|l| l.owner == 1), "not deleted (past {past})");
+    }
 }
 
 /// Two bump pull requests open at once, the older release's merging last: README pins don't go down
