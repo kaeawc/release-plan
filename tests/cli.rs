@@ -431,10 +431,32 @@ fn pick_tags_the_newest_commit_whose_own_run_passed() {
     );
     let pending = format!("{tip} 7200 pending\n{c} 3600 success\n");
     assert!(release_plan_with_stdin(&root, &["pick", "--commits", "-", "--highest", "none"], &pending).1.starts_with("mode=wait\n"));
+    // GitHub's own words, as `lock` reads them: not finished waits, any conclusion but success and cancelled fails.
+    for status in ["queued", "in_progress", "waiting", "requested"] {
+        let list = format!("{tip} 7200 {status}\n{c} 3600 success\n");
+        assert!(
+            release_plan_with_stdin(&root, &["pick", "--commits", "-", "--highest", "none"], &list).1.starts_with("mode=wait\n"),
+            "{status}"
+        );
+    }
+    for status in ["startup_failure", "timed_out", "action_required", "neutral", "skipped", "stale"] {
+        let list = format!("{tip} 7200 {status}\n{c} 3600 success\n");
+        assert_eq!(
+            release_plan_with_stdin(&root, &["pick", "--commits", "-", "--highest", "none"], &list),
+            (Some(0), want.clone()),
+            "{status}"
+        );
+    }
+    let cancelled = format!("{tip} 7200 cancelled\n{c} 3600 success\n");
+    assert_eq!(release_plan_with_stdin(&root, &["pick", "--commits", "-", "--highest", "none"], &cancelled), (Some(0), want.clone()));
     // What can't be right is an error.
-    for (list, highest) in
-        [("", "none"), (&*format!("{tip} 1 skipped\n"), "none"), (&*list, "latest"), (&*format!("{} 1 success\n", "f".repeat(40)), "none")]
-    {
+    for (list, highest) in [
+        ("", "none"),
+        (&*format!("{tip} 1 done\n"), "none"),
+        (&*format!("{tip} 1 completed\n"), "none"),
+        (&*list, "latest"),
+        (&*format!("{} 1 success\n", "f".repeat(40)), "none"),
+    ] {
         assert_eq!(
             release_plan_with_stdin(&root, &["pick", "--commits", "-", "--highest", highest], list),
             (Some(2), String::new()),

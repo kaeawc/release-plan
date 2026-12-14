@@ -6,6 +6,7 @@ use std::fmt;
 use semver::Version;
 
 use crate::Error;
+use crate::lock::{FAILED, RUNNING};
 
 /// The verdict of a commit's own CI push run, its latest attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,14 +26,22 @@ pub enum Status {
 impl std::str::FromStr for Status {
     type Err = Error;
 
+    /// A GitHub run's status, or its conclusion once it is `completed`, as `lock` reads it (`none` for no run):
+    /// not finished is `pending`, `cancelled` stays itself, every other conclusion but `success` is a `failure`.
     fn from_str(s: &str) -> Result<Self, Error> {
         Ok(match s {
             "success" => Status::Success,
-            "failure" => Status::Failure,
             "cancelled" => Status::Cancelled,
-            "pending" => Status::Pending,
             "none" => Status::None,
-            other => return Err(Error(format!("status `{other}` isn't success, failure, cancelled, pending or none"))),
+            s if RUNNING.contains(&s) => Status::Pending,
+            s if FAILED.contains(&s) => Status::Failure,
+            other => {
+                return Err(Error(format!(
+                    "status `{other}` isn't one of GitHub's ({}, success, {}) or none",
+                    RUNNING.join(", "),
+                    FAILED.join(", ")
+                )));
+            }
         })
     }
 }
@@ -273,6 +282,22 @@ mod tests {
     }
 
     use Status::{Cancelled, Failure, None as Nothing, Pending, Success};
+
+    #[test]
+    fn every_github_status_and_conclusion_is_read() {
+        for s in ["pending", "queued", "in_progress", "waiting", "requested", "running"] {
+            assert_eq!(s.parse::<Status>().unwrap(), Pending, "{s}");
+        }
+        for s in ["failure", "timed_out", "startup_failure", "neutral", "skipped", "stale", "action_required"] {
+            assert_eq!(s.parse::<Status>().unwrap(), Failure, "{s}");
+        }
+        assert_eq!("success".parse::<Status>().unwrap(), Success);
+        assert_eq!("cancelled".parse::<Status>().unwrap(), Cancelled);
+        assert_eq!("none".parse::<Status>().unwrap(), Nothing);
+        for s in ["", "completed", "Success", "done", "unknown", " success"] {
+            assert!(s.parse::<Status>().is_err(), "{s:?}");
+        }
+    }
 
     #[test]
     fn a_pending_tip_is_waited_for() {
