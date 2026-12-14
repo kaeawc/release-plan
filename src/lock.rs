@@ -1,0 +1,199 @@
+//! What a dispatched release does about the lock, the branch `release-in-progress`, before it picks. No git, files or
+//! clock.
+//!
+//! The lock is a commit of its own, a child of C whose message names the run that made it. A run deletes only its own
+//! lock (compare-and-set). A run that finished without tagging leaves a lock nobody needs; one that tagged and failed
+//! has a release to finish; one whose release is out holds it until `main` carries a version above that release.
+
+use std::fmt;
+
+use crate::Error;
+
+/// Who holds the lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// Nobody: there is no lock.
+    Nobody,
+    /// The release run with this id.
+    Run(u64),
+    /// The branch is there, but its commit isn't a lock that names a run.
+    Unknown,
+}
+
+/// The state of the run that holds the lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunStatus {
+    /// Queued, waiting or in progress: not finished, even if its runner is gone.
+    Running,
+    /// Finished, and every job passed.
+    Success,
+    /// Finished, and a job failed or was cancelled.
+    Failure,
+    /// It can't be read.
+    Unknown,
+}
+
+/// What `lock` decides from. What a case doesn't need may be `None`; one that it needs is an error.
+#[derive(Clone, Copy, Debug)]
+pub struct Facts {
+    /// This run's id.
+    pub run: u64,
+    /// Who holds the lock.
+    pub owner: Owner,
+    /// The owner run's state.
+    pub status: Option<RunStatus>,
+    /// Whether the tag of the version at the lock's C exists, on C or its pin child.
+    pub tagged: Option<bool>,
+    /// Whether `main`'s version is above that version.
+    pub main_past: Option<bool>,
+}
+
+/// What to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Go on: there is no lock, so pick and take it; or this run holds it, so C is the lock's parent.
+    Continue,
+    /// Delete the lock, compare-and-set on the commit read, then go on as if there were none.
+    Delete,
+    /// Re-run the owner's failed jobs, and release nothing in this run.
+    RerunFailed,
+    /// Re-run the owner's bump job, and release nothing in this run.
+    RerunBump,
+    /// Release nothing.
+    Refuse,
+}
+
+impl fmt::Display for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Action::Continue => "continue",
+            Action::Delete => "delete",
+            Action::RerunFailed => "rerun-failed",
+            Action::RerunBump => "rerun-bump",
+            Action::Refuse => "refuse",
+        })
+    }
+}
+
+/// The answer. Displayed, it is `action=` and `why=` lines.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Answer {
+    /// What to do.
+    pub action: Action,
+    /// Why, for people.
+    pub why: String,
+}
+
+impl fmt::Display for Answer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "action={}", self.action)?;
+        writeln!(f, "why={}", self.why.replace(['\r', '\n'], " "))
+    }
+}
+
+/// Decides what to do about the lock.
+///
+/// # Errors
+///
+/// When a fact the case needs is `None`.
+pub fn decide(facts: &Facts) -> Result<Answer, Error> {
+    fn need<T>(fact: Option<T>, name: &str) -> Result<T, Error> {
+        fact.ok_or_else(|| Error(format!("another run holds the lock: {name} is needed")))
+    }
+    let answer = |action, why: String| Ok(Answer { action, why });
+    let owner = match facts.owner {
+        Owner::Nobody => return answer(Action::Continue, "no release holds the lock".into()),
+        Owner::Unknown => {
+            return answer(Action::Refuse, "release-in-progress isn't a lock that names its run: delete it by hand".into());
+        }
+        Owner::Run(id) if id == facts.run => return answer(Action::Continue, "this run holds the lock already: C stays".into()),
+        Owner::Run(id) => id,
+    };
+    match need(facts.status, "--owner-status")? {
+        // A runner that died leaves its run in progress for a while; that is never taken for finished.
+        RunStatus::Running => return answer(Action::Refuse, format!("release run {owner} holds the lock and hasn't finished")),
+        RunStatus::Unknown => {
+            let why = format!(
+                "release run {owner} holds the lock and can't be read: if it is gone, finish its release by hand if it is tagged, then delete the lock"
+            );
+            return answer(Action::Refuse, why);
+        }
+        RunStatus::Success | RunStatus::Failure => {}
+    }
+    if !need(facts.tagged, "--tagged")? {
+        return answer(Action::Delete, format!("release run {owner} finished without tagging its version"));
+    }
+    if facts.status == Some(RunStatus::Failure) {
+        return answer(Action::RerunFailed, format!("release run {owner} tagged its version and then failed: finish it first"));
+    }
+    if need(facts.main_past, "--main-past")? {
+        return answer(Action::Delete, format!("release run {owner}'s version is out, and main carries a version above it"));
+    }
+    answer(
+        Action::RerunBump,
+        format!("release run {owner}'s version is out, and main doesn't carry a version above it yet: merge its bump"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(owner: Owner, status: Option<RunStatus>, tagged: Option<bool>, main_past: Option<bool>) -> Facts {
+        Facts { run: 7, owner, status, tagged, main_past }
+    }
+
+    fn action(f: Facts) -> Option<Action> {
+        decide(&f).ok().map(|a| a.action)
+    }
+
+    use RunStatus::{Failure, Running, Success, Unknown};
+
+    #[test]
+    fn no_lock_or_our_own_goes_on() {
+        assert_eq!(action(facts(Owner::Nobody, None, None, None)), Some(Action::Continue));
+        assert_eq!(action(facts(Owner::Run(7), None, None, None)), Some(Action::Continue));
+        assert_eq!(action(facts(Owner::Unknown, None, None, None)), Some(Action::Refuse));
+    }
+
+    #[test]
+    fn a_run_that_hasnt_finished_is_never_taken_for_finished() {
+        for tagged in [None, Some(false), Some(true)] {
+            assert_eq!(action(facts(Owner::Run(3), Some(Running), tagged, Some(true))), Some(Action::Refuse));
+            assert_eq!(action(facts(Owner::Run(3), Some(Unknown), tagged, Some(true))), Some(Action::Refuse));
+        }
+    }
+
+    #[test]
+    fn a_finished_run_without_a_tag_loses_its_lock() {
+        for status in [Success, Failure] {
+            for past in [None, Some(false), Some(true)] {
+                assert_eq!(action(facts(Owner::Run(3), Some(status), Some(false), past)), Some(Action::Delete));
+            }
+        }
+    }
+
+    #[test]
+    fn a_tagged_release_is_finished_before_another() {
+        for past in [None, Some(false), Some(true)] {
+            assert_eq!(action(facts(Owner::Run(3), Some(Failure), Some(true), past)), Some(Action::RerunFailed));
+        }
+        assert_eq!(action(facts(Owner::Run(3), Some(Success), Some(true), Some(false))), Some(Action::RerunBump));
+        assert_eq!(action(facts(Owner::Run(3), Some(Success), Some(true), Some(true))), Some(Action::Delete));
+    }
+
+    #[test]
+    fn a_missing_fact_is_an_error_naming_it() {
+        let err = |f| decide(&f).unwrap_err().to_string();
+        assert!(err(facts(Owner::Run(3), None, Some(true), Some(true))).contains("--owner-status"));
+        assert!(err(facts(Owner::Run(3), Some(Success), None, Some(true))).contains("--tagged"));
+        assert!(err(facts(Owner::Run(3), Some(Success), Some(true), None)).contains("--main-past"));
+    }
+
+    #[test]
+    fn the_answer_is_two_lines() {
+        let text = decide(&facts(Owner::Run(3), Some(Success), Some(false), None)).unwrap().to_string();
+        assert_eq!(text, "action=delete\nwhy=release run 3 finished without tagging its version\n");
+    }
+}

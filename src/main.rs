@@ -1,5 +1,6 @@
 //! Decides what a push, tag or pull request would release, before anything builds.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -7,7 +8,7 @@ use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 use semver::Version;
 
-use release_plan::{Changelog, Event, Policy, decide, manifest};
+use release_plan::{Changelog, Event, Policy, bump, decide, lock, manifest, pick, scope};
 
 #[derive(Parser)]
 #[command(
@@ -66,6 +67,62 @@ enum Cmd {
     Manual,
     /// Check that the versions the workspace pins its own crates to, and those of these other manifests, are its own.
     Check { manifests: Vec<PathBuf> },
+    /// A release dispatched from main: which commit to tag, the newest whose own CI run passed.
+    Pick {
+        /// The main branch's first-parent commits, the tip first, one a line: `<sha> <unix time> <status>`, the status
+        /// being success, failure, cancelled, pending or none. Relative to `--root`; `-` reads them from stdin.
+        #[arg(long, value_name = "PATH")]
+        commits: PathBuf,
+        /// The highest version that has a tag, or `none`.
+        #[arg(long, value_name = "VERSION")]
+        highest: String,
+        /// How many commits C may be behind the tip.
+        #[arg(long, default_value_t = 10)]
+        max_commits: usize,
+        /// How many hours C's commit time may be behind the tip's.
+        #[arg(long, default_value_t = 24)]
+        max_hours: u64,
+        /// Why a C over the limits is fine.
+        #[arg(long = "override", value_name = "REASON")]
+        override_reason: Option<String>,
+        /// A full SHA C must contain, one of the commits listed.
+        #[arg(long, value_name = "SHA")]
+        require: Option<String>,
+    },
+    /// A release dispatched from main: what to do about the lock another run may hold.
+    Lock {
+        /// This run's id.
+        #[arg(long)]
+        run: u64,
+        /// The run id the lock names, `none` when there is no lock, `unknown` when it names none.
+        #[arg(long)]
+        owner: String,
+        /// The owner run's state: running, success, failure, cancelled or unknown (it can't be read).
+        #[arg(long)]
+        owner_status: Option<String>,
+        /// Whether the tag of the version at the lock's C exists, on C or its pin child.
+        #[arg(long)]
+        tagged: Option<bool>,
+        /// Whether main's version is above the version at the lock's C.
+        #[arg(long)]
+        main_past: Option<bool>,
+        /// The version at the lock's C: main's is read from Cargo.toml and compared with it, in place of `--main-past`.
+        #[arg(long, value_name = "VERSION", conflicts_with = "main_past")]
+        held: Option<semver::Version>,
+    },
+    /// After a release: write main's next version into Cargo.toml and Cargo.lock, and the release into README pins.
+    Bump {
+        /// The version just released.
+        #[arg(long, value_name = "VERSION")]
+        released: semver::Version,
+    },
+    /// Whether the diff between two revisions only moves versions, as the bump after a release does.
+    Scope {
+        #[arg(long)]
+        base: String,
+        #[arg(long)]
+        head: String,
+    },
 }
 
 #[derive(clap::Args)]
@@ -94,9 +151,66 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let root = cli.root.as_path();
+    match cli.command {
+        Cmd::Pick { commits, highest, max_commits, max_hours, override_reason, require } => {
+            let text = if commits.as_os_str() == "-" {
+                let mut text = String::new();
+                std::io::stdin().read_to_string(&mut text).context("read the commits from stdin")?;
+                text
+            } else {
+                read(&root.join(&commits))?
+            };
+            let commits = pick::parse_commits(&text).context("--commits")?;
+            let highest = match highest.as_str() {
+                "none" => None,
+                v => Some(Version::parse(v.strip_prefix('v').unwrap_or(v)).with_context(|| format!("--highest `{v}`"))?),
+            };
+            let facts = pick::Facts {
+                commits: &commits,
+                highest: highest.as_ref(),
+                limits: pick::Limits { commits: max_commits, hours: max_hours },
+                override_reason: override_reason.as_deref(),
+                require: require.as_deref(),
+            };
+            let picked = pick::decide(&facts, |sha| -> anyhow::Result<Version> {
+                version_at(root, sha)?.and_then(|v| v.context("no version")).with_context(|| format!("Cargo.toml at {sha}"))
+            })?;
+            print!("{picked}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Lock { run, owner, owner_status, tagged, main_past, held } => {
+            let owner = match owner.as_str() {
+                "none" => lock::Owner::Nobody,
+                "unknown" => lock::Owner::Unknown,
+                id => lock::Owner::Run(id.parse().with_context(|| format!("--owner `{id}` isn't a run id, none or unknown"))?),
+            };
+            let status = owner_status
+                .map(|s| match s.as_str() {
+                    "running" => Ok(lock::RunStatus::Running),
+                    "success" => Ok(lock::RunStatus::Success),
+                    "failure" | "cancelled" => Ok(lock::RunStatus::Failure),
+                    "unknown" => Ok(lock::RunStatus::Unknown),
+                    other => Err(anyhow::anyhow!("--owner-status `{other}` isn't running, success, failure, cancelled or unknown")),
+                })
+                .transpose()?;
+            let main_past = match held {
+                Some(held) => Some(manifest::version(&read(&root.join("Cargo.toml"))?).context("Cargo.toml")? > held),
+                None => main_past,
+            };
+            print!("{}", lock::decide(&lock::Facts { run, owner, status, tagged, main_past })?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Bump { released } => bump_files(root, &released),
+        Cmd::Scope { base, head } => only_versions(root, &base, &head),
+        command => release_event(root, command),
+    }
+}
+
+/// `tag`, `push`, `pr`, `manual` and `check`.
+fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
     let text = read(&root.join("Cargo.toml"))?;
     let version = manifest::version(&text).context("Cargo.toml")?;
-    let (event, changelog) = match cli.command {
+    let (event, changelog) = match command {
         Cmd::Check { manifests } => return check(root, &version, &text, &manifests),
         Cmd::Manual => (Event::Manual, ChangelogArg { path: None }),
         Cmd::Tag { name, changelog } => (Event::Tag { name }, changelog),
@@ -129,6 +243,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             );
             (Event::PullRequest { release: branch.starts_with(&release_prefix), build_change, before, tagged, policy }, changelog)
         }
+        Cmd::Pick { .. } | Cmd::Lock { .. } | Cmd::Bump { .. } | Cmd::Scope { .. } => unreachable!("`run` decides these"),
     };
     // Read whatever the event decides, so a file that can't be read is never hidden by a skip.
     let decision = match changelog.path {
@@ -140,6 +255,65 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         None => decide(&version, &event, None)?,
     };
     print!("{decision}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Writes main's next version after `released` into Cargo.toml and Cargo.lock, and `released` into the README's pins.
+fn bump_files(root: &Path, released: &Version) -> anyhow::Result<ExitCode> {
+    let text = read(&root.join("Cargo.toml"))?;
+    let main = manifest::version(&text).context("Cargo.toml")?;
+    let name = manifest::name(&text).context("Cargo.toml")?.context("Cargo.toml has no [package] name, so its own entries are unknown")?;
+    let next = bump::next_version(&main, released)?;
+    let mut files = vec![("Cargo.toml", text.clone(), bump::manifest(&text, &next).context("Cargo.toml")?)];
+    if let Some(lock) = read_if_there(&root.join("Cargo.lock"))? {
+        let new = bump::lockfile(&lock, &name, &next).context("Cargo.lock")?;
+        files.push(("Cargo.lock", lock, new));
+    }
+    if let Some(readme) = read_if_there(&root.join("README.md"))? {
+        let new = bump::readme(&readme, &name, released);
+        files.push(("README.md", readme, new));
+    }
+    // Everything is worked out before anything is written.
+    files.retain(|(_, old, new)| old != new);
+    for (path, _, new) in &files {
+        std::fs::write(root.join(path), new).with_context(|| format!("write {path}"))?;
+    }
+    println!("version={next}");
+    println!("changed={}", files.iter().map(|(p, _, _)| *p).collect::<Vec<_>>().join(" "));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn read_if_there(path: &Path) -> anyhow::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// Prints whether the diff from `base` to `head` only moves versions.
+fn only_versions(root: &Path, base: &str, head: &str) -> anyhow::Result<ExitCode> {
+    let raw = git(root, &["diff", "--raw", "--no-renames", "--no-abbrev", "-z", "--end-of-options", base, head, "--"])?;
+    let fields: Vec<&str> = raw.split_terminator('\0').collect();
+    let mut changes = Vec::new();
+    for pair in fields.chunks(2) {
+        let [meta, path] = pair else { bail!("git diff --raw: an entry without a path") };
+        let meta: Vec<&str> = meta.trim_start_matches(':').split_whitespace().collect();
+        let [old_mode, new_mode, old_blob, new_blob, status] = meta[..] else { bail!("git diff --raw: `{}`", meta.join(" ")) };
+        let status = status.chars().next().context("git diff --raw: no status")?;
+        let mut change =
+            scope::Change { status, path: (*path).to_owned(), old_mode: old_mode.into(), new_mode: new_mode.into(), ..Default::default() };
+        // Only these are read, and only when they change in place.
+        if status == 'M' && ["Cargo.toml", "Cargo.lock", "README.md"].contains(path) {
+            change.old = git(root, &["cat-file", "blob", old_blob])?;
+            change.new = git(root, &["cat-file", "blob", new_blob])?;
+        }
+        changes.push(change);
+    }
+    let name = git(root, &["show", "--end-of-options", &format!("{head}:Cargo.toml")]).ok().and_then(|t| manifest::name(&t).ok().flatten());
+    let why = scope::why_not(&changes, name.as_deref());
+    println!("only={}", why.is_none());
+    println!("why={}", why.as_deref().unwrap_or("only versions move").replace(['\r', '\n'], " "));
     Ok(ExitCode::SUCCESS)
 }
 

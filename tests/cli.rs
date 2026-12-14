@@ -389,3 +389,166 @@ fn a_changelog_that_cannot_be_read_is_an_error_even_when_the_event_skips() {
     assert_eq!(release_plan(&root, &["pr", "--branch", "fix", "--base", "HEAD^", "--changelog", "CHANGELOG.md"]).0, Some(2));
     assert_eq!(release_plan(&root, &["push", "--before", "HEAD"]).0, Some(0));
 }
+
+fn release_plan_with_stdin(root: &Path, args: &[&str], stdin: &str) -> (Option<i32>, String) {
+    use std::io::Write as _;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_release-plan"))
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("run release-plan");
+    child.stdin.take().expect("stdin").write_all(stdin.as_bytes()).expect("write stdin");
+    let out = child.wait_with_output().expect("wait");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn head(root: &Path, rev: &str) -> String {
+    let out = Command::new("git").arg("-C").arg(root).args(["rev-parse", rev]).output().expect("git");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn pick_tags_the_newest_commit_whose_own_run_passed() {
+    let root = repo("pick");
+    let (tip, c) = (head(&root, "HEAD"), head(&root, "HEAD^"));
+    let list = format!("{tip} 7200 failure\n{c} 3600 success\n");
+    let want = format!(
+        "mode=release\nwhy={} is the newest commit whose own CI run passed, 1 behind the tip\nc={c}\nversion=1.0.0\ntag=v1.0.0\nbehind=1\nhours=1\nleft-out={tip}\n",
+        &c[..12]
+    );
+    assert_eq!(release_plan_with_stdin(&root, &["pick", "--commits", "-", "--highest", "none"], &list), (Some(0), want.clone()));
+    std::fs::write(root.join("commits.txt"), &list).expect("write");
+    assert_eq!(release_plan(&root, &["pick", "--commits", "commits.txt", "--highest", "0.9.0"]).1, want);
+    // The version is read at C, not at the tip: 1.0.0 is tagged, so it isn't above the highest tag.
+    let (code, out) = release_plan(&root, &["pick", "--commits", "commits.txt", "--highest", "v1.0.0"]);
+    assert_eq!(
+        (code, out.lines().take(2).collect::<Vec<_>>()),
+        (Some(0), vec!["mode=refuse", "why=1.0.0 isn't above the highest tag, v1.0.0: main must carry the next version"])
+    );
+    let pending = format!("{tip} 7200 pending\n{c} 3600 success\n");
+    assert!(release_plan_with_stdin(&root, &["pick", "--commits", "-", "--highest", "none"], &pending).1.starts_with("mode=wait\n"));
+    // What can't be right is an error.
+    for (list, highest) in
+        [("", "none"), (&*format!("{tip} 1 skipped\n"), "none"), (&*list, "latest"), (&*format!("{} 1 success\n", "f".repeat(40)), "none")]
+    {
+        assert_eq!(
+            release_plan_with_stdin(&root, &["pick", "--commits", "-", "--highest", highest], list),
+            (Some(2), String::new()),
+            "{list:?}"
+        );
+    }
+    assert_eq!(release_plan(&root, &["pick", "--commits", "missing.txt", "--highest", "none"]).0, Some(2));
+    assert_eq!(release_plan_with_stdin(&root, &["pick", "--commits", "-", "--highest", "none", "--require", "HEAD"], &list).0, Some(2));
+    let (code, out) = release_plan_with_stdin(&root, &["pick", "--commits", "-", "--highest", "none", "--require", &tip], &list);
+    assert_eq!((code, out.lines().next()), (Some(0), Some("mode=refuse")), "the fix isn't in C");
+}
+
+#[test]
+fn lock_decides_from_flags() {
+    let root = repo("lock");
+    let lock = |args: &[&str]| release_plan(&root, &[&["lock", "--run", "7"], args].concat());
+    assert_eq!(lock(&["--owner", "none"]), (Some(0), "action=continue\nwhy=no release holds the lock\n".into()));
+    assert_eq!(lock(&["--owner", "7"]).1.lines().next(), Some("action=continue"));
+    assert_eq!(lock(&["--owner", "unknown"]).1.lines().next(), Some("action=refuse"));
+    let other = |status: &str, tagged: &str, past: &str| {
+        lock(&["--owner", "3", "--owner-status", status, "--tagged", tagged, "--main-past", past]).1.lines().next().map(str::to_owned)
+    };
+    assert_eq!(other("running", "true", "true").as_deref(), Some("action=refuse"));
+    assert_eq!(other("cancelled", "false", "false").as_deref(), Some("action=delete"));
+    assert_eq!(other("cancelled", "true", "true").as_deref(), Some("action=rerun-failed"));
+    assert_eq!(other("success", "true", "false").as_deref(), Some("action=rerun-bump"));
+    assert_eq!(other("success", "true", "true").as_deref(), Some("action=delete"));
+    // `--held` compares with main's version in Cargo.toml, 1.1.0.
+    for (held, want) in [("1.0.0", "action=delete"), ("1.1.0", "action=rerun-bump")] {
+        let (code, out) = lock(&["--owner", "3", "--owner-status", "success", "--tagged", "true", "--held", held]);
+        assert_eq!((code, out.lines().next()), (Some(0), Some(want)), "{held}");
+    }
+    // A fact the case needs, missing or wrong, is an error.
+    assert_eq!(lock(&["--owner", "3", "--owner-status", "success", "--tagged", "true"]), (Some(2), String::new()));
+    assert_eq!(lock(&["--owner", "3"]), (Some(2), String::new()));
+    assert_eq!(lock(&["--owner", "someone"]).0, Some(2));
+    assert_eq!(lock(&["--owner", "3", "--owner-status", "done"]).0, Some(2));
+}
+
+const MANIFEST: &str =
+    "[package]\nname = \"my-tool\"\nversion = \"{}\"\nedition = \"2024\"\n\n[dependencies]\nclap = { version = \"4\" }\n";
+const LOCK: &str = "version = 4\n\n[[package]]\nname = \"clap\"\nversion = \"4.5.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"my-tool\"\nversion = \"{}\"\ndependencies = [\n \"clap\",\n]\n";
+const README: &str = "# my-tool\n\n    cargo binstall my-tool@{}\n\nAnswers in under a second.\n";
+
+fn tool(name: &str, version: &str, pin: &str) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    for (path, text) in [
+        ("Cargo.toml", MANIFEST.replace("{}", version)),
+        ("Cargo.lock", LOCK.replace("{}", version)),
+        ("README.md", README.replace("{}", pin)),
+    ] {
+        std::fs::write(root.join(path), text).expect("write");
+    }
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "base"]);
+    root
+}
+
+#[test]
+fn bump_writes_the_next_version_and_scope_passes_it() {
+    let root = tool("bump", "0.4.0", "0.3.0");
+    assert_eq!(
+        release_plan(&root, &["bump", "--released", "0.4.0"]),
+        (Some(0), "version=0.4.1\nchanged=Cargo.toml Cargo.lock README.md\n".into())
+    );
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).expect("read");
+    assert_eq!(read("Cargo.toml"), MANIFEST.replace("{}", "0.4.1"));
+    assert_eq!(read("Cargo.lock"), LOCK.replace("{}", "0.4.1"));
+    assert_eq!(read("README.md"), README.replace("{}", "0.4.0"));
+    // Again: nothing more to do.
+    assert_eq!(release_plan(&root, &["bump", "--released", "0.4.0"]), (Some(0), "version=0.4.1\nchanged=\n".into()));
+    git(&root, &["commit", "-qam", "bump"]);
+    assert_eq!(
+        release_plan(&root, &["scope", "--base", "HEAD^", "--head", "HEAD"]),
+        (Some(0), "only=true\nwhy=only versions move\n".into())
+    );
+    std::fs::write(root.join("src/main.rs"), "fn main() { evil() }\n").expect("write");
+    git(&root, &["commit", "-qam", "more"]);
+    let want = "only=false\nwhy=src/main.rs: a change that isn't a version\n";
+    assert_eq!(release_plan(&root, &["scope", "--base", "HEAD~2", "--head", "HEAD"]), (Some(0), want.into()));
+    assert_eq!(
+        release_plan(&root, &["scope", "--base", "HEAD", "--head", "HEAD"]),
+        (Some(0), "only=false\nwhy=it changes nothing\n".into())
+    );
+    assert_eq!(release_plan(&root, &["scope", "--base", "no-such-commit", "--head", "HEAD"]), (Some(2), String::new()));
+}
+
+#[test]
+fn bump_keeps_a_version_main_raised_and_refuses_what_it_cant_write() {
+    let root = tool("bump-raised", "0.5.0", "0.3.0");
+    assert_eq!(release_plan(&root, &["bump", "--released", "0.4.0"]), (Some(0), "version=0.5.0\nchanged=README.md\n".into()));
+    assert_eq!(release_plan(&root, &["bump", "--released", "0.4.0-rc.1"]), (Some(2), String::new()));
+    // A version that isn't on a line of its own is left as it is, and nothing is written.
+    std::fs::write(root.join("Cargo.toml"), "package = { name = \"my-tool\", version = \"0.5.0\" }\n").expect("write");
+    let readme = std::fs::read_to_string(root.join("README.md")).expect("read");
+    assert_eq!(release_plan(&root, &["bump", "--released", "0.5.0"]), (Some(2), String::new()));
+    assert_eq!(std::fs::read_to_string(root.join("README.md")).expect("read"), readme);
+}
+
+#[cfg(unix)]
+#[test]
+fn scope_refuses_a_symlink_and_a_mode_change() {
+    let root = tool("scope-modes", "0.4.0", "0.3.0");
+    std::os::unix::fs::symlink("src/main.rs", root.join("CHANGELOG.md")).expect("symlink");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "link"]);
+    let (code, out) = release_plan(&root, &["scope", "--base", "HEAD^", "--head", "HEAD"]);
+    assert_eq!((code, out.as_str()), (Some(0), "only=false\nwhy=CHANGELOG.md: a symbolic link\n"));
+    git(&root, &["update-index", "--chmod=+x", "README.md"]);
+    git(&root, &["commit", "-qm", "mode"]);
+    let (code, out) = release_plan(&root, &["scope", "--base", "HEAD^", "--head", "HEAD"]);
+    assert_eq!((code, out.as_str()), (Some(0), "only=false\nwhy=README.md: its mode changes, 100644 to 100755\n"));
+}
