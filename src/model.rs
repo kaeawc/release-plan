@@ -4,19 +4,27 @@
 //! The world: `main` is a list of squash commits, each with its own CI run that is pending until it passes, fails or
 //! (when it isn't the tip) is cancelled. Pull requests merge, some raising the version. Release runs are dispatched; a
 //! run asks `lock`, then `pick`, takes the lock, checks C again under it with `pick`, builds, tags, publishes and opens
-//! the bump pull request. Any job can fail (its cleanup deletes the run's own lock unless its tag exists), its runner
-//! can die (no cleanup), and a person can re-run a failed job. The bump pull request merges at any time, its version
-//! from `bump::next_version`. Not modeled: changelog fragments, the pin child, more than one CI workflow.
+//! the bump pull request. Every job after the one that takes the lock asks `lock` first, and goes on only when it
+//! answers `continue` for a lock that is there: the model never checks the owner itself, so a `lock` that lets another
+//! run through breaks the invariants below. Any job can fail (its cleanup deletes the run's own lock unless the run made
+//! its tag), its runner can die (no cleanup), and a person can re-run a failed job. Bump pull requests, one a release and
+//! several open at once, merge in any order and at any time, written against `main` as it is then: its version from
+//! `bump::next_version`, its files from `bump::manifest` and `bump::readme`. A person can close one unmerged. Not
+//! modeled: changelog fragments, the pin child, more than one CI workflow.
 //!
-//! After every step: every tag is on a commit whose own CI passed; only the lock's owner tags, publishes or bumps; no
-//! version is tagged twice and tags only rise; main's version never goes down, and is above every release whose bump
-//! merged. After each sequence, in a hostile world (main stays red, no merges, no re-runs by hand) where the release
-//! machinery itself is fair (its steps succeed, and dispatches happen), the lock is released and main is above every tag.
+//! After every step: a release's C is the newest commit whose own CI passed, and the tip had finished; every tag is on a
+//! commit whose own CI passed; only the lock's owner tags, publishes or bumps, and only one run is past the lock with
+//! `lock`'s leave; no run comes to tag a version that has a tag, none is published by two runs, and tags only rise;
+//! main's version and README pins never go down, main is above every release whose bump merged, and every bump passes
+//! `scope`. After each sequence, in a hostile world (main stays red, no merges, no re-runs by hand) where the release
+//! machinery itself is fair (its steps succeed, and dispatches happen), the lock is released and main is above every
+//! tag.
 
 use semver::Version;
 
 use crate::lock::{self, Action, Owner, RunStatus};
 use crate::pick::{self, Commit, Limits, Mode, Status};
+use crate::scope::{self, Change};
 use crate::{Error, bump};
 
 /// xorshift64*: small, deterministic and good enough to explore.
@@ -91,6 +99,10 @@ struct Run {
     c: Option<usize>,
     resumed: bool,
     reruns: u32,
+    /// `lock` let it go on at its last step past the lock.
+    cleared: bool,
+    /// It made its tag. A run knows this of itself: a re-run keeps the jobs that passed.
+    tagged: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +116,8 @@ struct MainCommit {
     sha: String,
     time: i64,
     version: Version,
+    /// The README's pin.
+    pin: Version,
     ci: Status,
 }
 
@@ -114,9 +128,11 @@ struct World {
     runs: Vec<Run>,
     lock: Option<Lock>,
     tags: Vec<(Version, usize)>,
-    /// The open bump pull request: the release it follows.
-    bump: Option<Version>,
+    /// The open bump pull requests: the releases they follow.
+    bumps: Vec<Version>,
     bumped: Vec<Version>,
+    /// Each version published, and the run that did.
+    published: Vec<(Version, u64)>,
     log: Vec<String>,
 }
 
@@ -131,8 +147,20 @@ impl World {
     }
 
     fn commit(&mut self, version: Version) {
+        let pin = self.main.last().map_or(Version::new(0, 3, 0), |c| c.pin.clone());
+        self.commit_pinned(version, pin);
+    }
+
+    fn commit_pinned(&mut self, version: Version, pin: Version) {
         let sha = format!("{:040x}", self.main.len() + 1);
-        self.main.push(MainCommit { sha, time: self.now, version, ci: Status::Pending });
+        self.main.push(MainCommit { sha, time: self.now, version, pin, ci: Status::Pending });
+    }
+
+    /// Makes run `i` active again, from `phase`.
+    fn activate(&mut self, i: usize, phase: Phase) {
+        self.runs[i].life = Life::Active;
+        self.runs[i].phase = phase;
+        self.runs[i].cleared = false;
     }
 
     fn tip(&self) -> &MainCommit {
@@ -183,12 +211,13 @@ impl World {
         }
     }
 
-    /// A job's cleanup: the run's own lock goes, unless the tag of its C exists.
+    /// A job's cleanup: the run's own lock goes, unless the run made its tag. One that another run made doesn't count:
+    /// a run that locked a C released meanwhile has nothing to finish.
     fn cleanup(&mut self, i: usize) {
         let r = &self.runs[i];
         if let (true, Some(l)) = (r.phase.after_lock(), self.lock)
             && l.owner == r.id
-            && !self.tagged_at(l.c)
+            && !r.tagged
         {
             self.lock = None;
         }
@@ -204,11 +233,18 @@ impl World {
     fn step(&mut self, i: usize) -> bool {
         let r = self.runs[i].clone();
         let set = |w: &mut World, phase: Phase| w.runs[i].phase = phase;
-        if r.phase.after_lock() && self.lock.is_none_or(|l| l.owner != r.id) {
-            self.log.push(format!("run {} stops: the lock isn't its own", r.id));
-            self.runs[i].life = Life::Done;
-            set(self, Phase::Over);
-            return true;
+        if r.phase.after_lock() {
+            // The job asks `lock` with its own run id: `continue` for a lock that is there is its leave to go on.
+            let facts = self.lock_facts(r.id);
+            let answer = lock::decide(&facts).unwrap();
+            let go = answer.action == Action::Continue && facts.owner != Owner::Nobody;
+            self.runs[i].cleared = go;
+            if !go {
+                self.log.push(format!("run {} stops: lock says {} ({})", r.id, answer.action, answer.why));
+                self.runs[i].life = Life::Done;
+                set(self, Phase::Over);
+                return true;
+            }
         }
         match r.phase {
             Phase::Start => {
@@ -231,8 +267,7 @@ impl World {
                     Action::RerunFailed | Action::RerunBump => {
                         let o = owner_index.unwrap();
                         let phase = if answer.action == Action::RerunBump { Phase::Bump } else { self.runs[o].phase.job_start() };
-                        self.runs[o].life = Life::Active;
-                        self.runs[o].phase = phase;
+                        self.activate(o, phase);
                         self.runs[i].life = Life::Done;
                         set(self, Phase::Over);
                     }
@@ -252,8 +287,11 @@ impl World {
                         set(self, Phase::Over);
                     }
                     Mode::Release => {
-                        let c = pick.c.unwrap();
-                        self.runs[i].c = self.main.iter().position(|m| m.sha == c);
+                        let c = self.main.iter().position(|m| Some(&m.sha) == pick.c.as_ref()).unwrap();
+                        assert_ne!(self.tip().ci, Status::Pending, "PICK_WAITS: c{c} while the tip may still pass\n{}", self.trace());
+                        let newer_green = self.main[c + 1..].iter().any(|m| m.ci == Status::Success);
+                        assert!(!newer_green, "PICK_NEWEST: c{c} has a newer green commit\n{}", self.trace());
+                        self.runs[i].c = Some(c);
                         set(self, Phase::Lock);
                     }
                 }
@@ -272,8 +310,8 @@ impl World {
             Phase::Check => {
                 let c = r.c.unwrap();
                 // Our own tag at C, in a run that held the lock already, is done; otherwise C's line alone, picked again
-                // against the tags as they are now.
-                let ok = if r.resumed && self.tagged_at(c) {
+                // against the tags as they are now. A tag at C that this run didn't make is another release's.
+                let ok = if r.resumed && r.tagged && self.tagged_at(c) {
                     true
                 } else {
                     let m = &self.main[c];
@@ -296,16 +334,14 @@ impl World {
                 let c = r.c.unwrap();
                 let version = self.main[c].version.clone();
                 match self.tag_of(&version) {
-                    Some(at) if at == c => set(self, Phase::Publish),
-                    Some(_) => {
-                        self.log.push(format!("run {} tag v{version} exists elsewhere: fails", r.id));
-                        self.runs[i].life = Life::Failed;
-                        self.cleanup(i);
-                    }
+                    Some(at) if at == c && r.tagged => set(self, Phase::Publish),
+                    // The check under the lock refuses a version that has a tag, so no run gets here with one.
+                    Some(at) => panic!("TAG_ONCE: run {} would tag v{version} at c{c}, tagged at c{at} already\n{}", r.id, self.trace()),
                     None => {
                         self.effect(i, "tags");
                         assert_eq!(self.main[c].ci, Status::Success, "TAG_GREEN\n{}", self.trace());
                         self.tags.push((version.clone(), c));
+                        self.runs[i].tagged = true;
                         self.log.push(format!("run {} tags v{version} at c{c}", r.id));
                         set(self, Phase::Publish);
                     }
@@ -313,11 +349,19 @@ impl World {
             }
             Phase::Publish => {
                 self.effect(i, "publishes");
+                let version = self.main[r.c.unwrap()].version.clone();
+                if !self.published.contains(&(version.clone(), r.id)) {
+                    self.published.push((version, r.id));
+                }
                 set(self, Phase::Bump);
             }
             Phase::Bump => {
                 self.effect(i, "bumps");
-                self.bump = Some(self.main[r.c.unwrap()].version.clone());
+                // Written again, it is the same pull request.
+                let released = self.main[r.c.unwrap()].version.clone();
+                if !self.bumps.contains(&released) {
+                    self.bumps.push(released);
+                }
                 self.runs[i].life = Life::Done;
                 set(self, Phase::Over);
             }
@@ -326,11 +370,37 @@ impl World {
         true
     }
 
-    fn merge_bump(&mut self) {
-        let released = self.bump.take().unwrap();
-        let next = bump::next_version(&self.tip().version, &released).unwrap();
-        self.log.push(format!("bump after v{released} merges: main is {next}"));
-        self.commit(next);
+    /// Bump pull request `k` merges, written against `main` as it is now, and its diff has to pass `scope`.
+    fn merge_bump(&mut self, k: usize) {
+        let released = self.bumps.remove(k);
+        let tip = self.tip().clone();
+        let next = bump::next_version(&tip.version, &released).unwrap();
+        let manifest = |v: &Version| format!("[package]\nname = \"my-tool\"\nversion = \"{v}\"\n");
+        let readme = |v: &Version| format!("# my-tool\n\n    cargo install my-tool@{v}\n");
+        let files = [
+            ("Cargo.toml", manifest(&tip.version), bump::manifest(&manifest(&tip.version), &next).unwrap()),
+            ("README.md", readme(&tip.pin), bump::readme(&readme(&tip.pin), "my-tool", &released).unwrap()),
+        ];
+        let changes: Vec<Change> = files
+            .iter()
+            .filter(|(_, old, new)| old != new)
+            .map(|(path, old, new)| Change {
+                status: 'M',
+                path: (*path).into(),
+                old_mode: "100644".into(),
+                new_mode: "100644".into(),
+                old: old.clone(),
+                new: new.clone(),
+            })
+            .collect();
+        if !changes.is_empty() {
+            let why = scope::why_not(&changes, Some("my-tool"), None);
+            assert_eq!(why, None, "BUMP_SCOPE: the bump after v{released}\n{}", self.trace());
+        }
+        let pin = files[1].2.rsplit('@').next().unwrap().trim();
+        let pin = Version::parse(pin).unwrap();
+        self.log.push(format!("bump after v{released} merges: main is {next}, its pins {pin}"));
+        self.commit_pinned(next, pin);
         self.bumped.push(released);
     }
 
@@ -341,11 +411,16 @@ impl World {
             assert_eq!(self.main[*c].ci, Status::Success, "TAG_GREEN: v{v}\n{}", self.trace());
         }
         assert!(self.main.windows(2).all(|w| w[0].version <= w[1].version), "MAIN_MONOTONE\n{}", self.trace());
+        assert!(self.main.windows(2).all(|w| w[0].pin <= w[1].pin), "PIN_MONOTONE\n{}", self.trace());
         for v in &self.bumped {
             assert!(self.tip().version > *v, "MAIN_ABOVE_RELEASED: v{v}\n{}", self.trace());
         }
-        let past_lock =
-            self.runs.iter().filter(|r| r.life == Life::Active && r.phase.after_lock() && self.lock.is_some_and(|l| l.owner == r.id));
+        for (n, (v, run)) in self.published.iter().enumerate() {
+            let twice = self.published[..n].iter().any(|(w, other)| w == v && other != run);
+            assert!(!twice, "PUBLISH_ONCE: v{v} by a second run, {run}\n{}", self.trace());
+        }
+        // Only `lock`'s answer decides who is past it, so this is what fails if it lets a second run through.
+        let past_lock = self.runs.iter().filter(|r| r.life == Life::Active && r.phase.after_lock() && r.cleared);
         assert!(past_lock.count() <= 1, "ONE_RELEASE\n{}", self.trace());
     }
 
@@ -360,7 +435,16 @@ impl World {
     fn dispatch(&mut self) {
         let id = self.runs.len() as u64 + 1;
         self.log.push(format!("dispatch run {id}"));
-        self.runs.push(Run { id, phase: Phase::Start, life: Life::Active, c: None, resumed: false, reruns: 1 });
+        self.runs.push(Run {
+            id,
+            phase: Phase::Start,
+            life: Life::Active,
+            c: None,
+            resumed: false,
+            reruns: 1,
+            cleared: false,
+            tagged: false,
+        });
     }
 
     /// One random event. False if it couldn't happen.
@@ -430,17 +514,24 @@ impl World {
                 if failed.is_empty() {
                     return false;
                 }
-                let r = &mut self.runs[failed[rng.index(failed.len())]];
-                r.reruns -= 1;
-                r.life = Life::Active;
-                r.phase = r.phase.job_start();
-                self.log.push(format!("a person re-runs run {}'s failed job ({:?})", r.id, r.phase));
+                let i = failed[rng.index(failed.len())];
+                self.runs[i].reruns -= 1;
+                self.activate(i, self.runs[i].phase.job_start());
+                self.log.push(format!("a person re-runs run {}'s failed job ({:?})", self.runs[i].id, self.runs[i].phase));
             }
-            _ => {
-                if self.bump.is_none() {
+            18 => {
+                if self.bumps.is_empty() {
                     return false;
                 }
-                self.merge_bump();
+                self.merge_bump(rng.index(self.bumps.len()));
+            }
+            _ => {
+                // Now and then a person closes a bump pull request without merging it.
+                if self.bumps.is_empty() || rng.below(3) != 0 {
+                    return false;
+                }
+                let released = self.bumps.remove(rng.index(self.bumps.len()));
+                self.log.push(format!("the bump after v{released} is closed unmerged"));
             }
         }
         true
@@ -461,8 +552,8 @@ impl World {
             }
             if let Some(i) = self.runs.iter().position(|r| r.life == Life::Active) {
                 assert!(self.step(i), "a run waits on a tip that isn't pending\n{}", self.trace());
-            } else if self.bump.is_some() {
-                self.merge_bump();
+            } else if !self.bumps.is_empty() {
+                self.merge_bump(0);
             } else if dispatches < 20 {
                 dispatches += 1;
                 self.dispatch();
@@ -511,7 +602,7 @@ fn a_release_goes_out_and_main_moves_past_it() {
     }
     assert_eq!(w.tags, [(Version::new(0, 4, 0), 0)]);
     assert!(w.lock.is_some(), "held until main is past the release");
-    w.merge_bump();
+    w.merge_bump(0);
     assert_eq!(w.tip().version, Version::new(0, 4, 1));
     assert!(w.drain());
 }
@@ -531,7 +622,7 @@ fn a_stale_pick_is_refused_under_the_lock() {
         w.check();
     }
     assert_eq!(w.tags, [(Version::new(0, 5, 0), 1)]);
-    w.merge_bump();
+    w.merge_bump(0);
     w.dispatch();
     assert!(w.step(2), "a dispatch deletes the finished release's lock");
     assert!(w.lock.is_none());
@@ -541,4 +632,61 @@ fn a_stale_pick_is_refused_under_the_lock() {
     }
     assert_eq!(w.tags, [(Version::new(0, 5, 0), 1)], "v0.4.0 is never tagged after v0.5.0");
     assert!(w.lock.is_none(), "the refused run deleted its own lock");
+}
+
+/// Found by the model once it counted publishes: a run that locked a C another run released meanwhile, and died in
+/// its check, is re-run by `rerun-failed` (C's tag exists). It must not take that tag for its own and publish again.
+#[test]
+fn a_tag_another_run_made_is_not_taken_for_ours() {
+    let mut w = World::new();
+    w.dispatch();
+    assert!(w.step(0) && w.step(0));
+    assert_eq!(w.runs[0].phase, Phase::Lock, "picked c0, not locked yet");
+    w.dispatch();
+    while w.runs[1].life == Life::Active {
+        assert!(w.step(1));
+        w.check();
+    }
+    assert_eq!(w.tags, [(Version::new(0, 4, 0), 0)]);
+    w.merge_bump(0);
+    w.dispatch();
+    assert!(w.step(2), "a dispatch deletes the finished release's lock");
+    assert!(w.lock.is_none());
+    assert!(w.step(0) && w.lock.is_some_and(|l| l.owner == 1), "run 1 locks c0, released by run 2");
+    w.runs[0].life = Life::Dead;
+    w.dispatch();
+    assert!(w.step(3));
+    assert_eq!(w.runs[0].life, Life::Active, "rerun-failed: C's tag exists");
+    while w.runs[0].life == Life::Active {
+        assert!(w.step(0));
+        w.check();
+    }
+    assert_eq!(w.published, [(Version::new(0, 4, 0), 2)], "published once, by the run that tagged it");
+    assert!(w.lock.is_none(), "the refused run deleted its own lock");
+}
+
+/// Two bump pull requests open at once, the older release's merging last: README pins don't go down
+/// (tinkworks/release-plan#48).
+#[test]
+fn an_older_bump_merging_last_keeps_the_newer_pins() {
+    let mut w = World::new();
+    let release = |w: &mut World, i: usize| {
+        while w.runs[i].life == Life::Active {
+            assert!(w.step(i));
+            w.check();
+        }
+    };
+    w.dispatch();
+    release(&mut w, 0);
+    w.commit(Version::new(0, 5, 0));
+    w.main[1].ci = Status::Success;
+    w.dispatch();
+    release(&mut w, 1);
+    assert_eq!(w.tags, [(Version::new(0, 4, 0), 0), (Version::new(0, 5, 0), 1)]);
+    assert_eq!(w.bumps, [Version::new(0, 4, 0), Version::new(0, 5, 0)]);
+    w.merge_bump(1);
+    w.check();
+    w.merge_bump(0);
+    w.check();
+    assert_eq!((w.tip().version.clone(), w.tip().pin.clone()), (Version::new(0, 5, 1), Version::new(0, 5, 0)));
 }

@@ -98,9 +98,16 @@ release-plan lock --run "$GITHUB_RUN_ID" --owner 1234 --owner-status failure --t
 ```
 
 The lock is a commit of its own, a child of C whose message names the run that made it: `--owner` is that run's id,
-`none` without a lock, `unknown` for one that names no run. `--owner-status` is `running` (queued or in progress:
-a run whose runner died is still running until GitHub says it isn't), `success`, `failure`, `cancelled` or `unknown`
-(it can't be read). `--tagged` says whether the tag of the version at the lock's C exists, on C or its pin child.
+`none` without a lock, `unknown` for one that names no run. `--owner-status` is the run's status as GitHub gives it, or
+its conclusion once it is `completed`, or `unknown` when it can't be read:
+
+- Not finished: `queued`, `in_progress`, `waiting`, `requested`, `pending` (or `running`). A run whose runner died is
+  still running until GitHub says it isn't.
+- `success`.
+- Finished other than with success, all taken as failed: `failure`, `cancelled`, `timed_out`, `startup_failure`,
+  `neutral`, `skipped`, `stale`, `action_required`.
+
+Anything else is an error. `--tagged` says whether the tag of the version at the lock's C exists, on C or its pin child.
 `--main-past` says whether `main`'s version is above it, or `--held <version>` compares it with `Cargo.toml`'s.
 
 | The lock | `action` |
@@ -146,7 +153,9 @@ release-plan bump --released 0.4.0
 
 After `v0.4.0` is out, it sets `main`'s version to the higher of its own and `0.4.1`, so a version a pull request
 raised meanwhile is kept, in `Cargo.toml` (`workspace.package.version` or `package.version`) and in the package's own
-entry in `Cargo.lock`, and sets the README's `name@X.Y.Z` pins to `0.4.0`. A file that isn't there is skipped.
+entry in `Cargo.lock`, and raises the README's `name@X.Y.Z` pins below `0.4.0` to it. A pin already at or above it
+stays, so an older release's bump written after a newer one's merged never lowers one. A file that isn't there is
+skipped.
 `changed` lists what it wrote; empty means `main` carries it all already. The version is read from the parsed TOML and
 edited only on its own `version = "…"` line; what can't be written so, or would be more than a bump by `scope`'s rules,
 is an error, and then nothing is written.
@@ -154,7 +163,7 @@ is an error, and then nothing is written.
 ### scope
 
 ```bash
-release-plan scope --base HEAD^1 --head HEAD
+release-plan scope --base HEAD^1 --head HEAD --binary-json v0.4.0:binary.json
 ```
 
 The bump pull request is judged by its own diff, so a red `main` can't hold the lock. It is only a bump when every
@@ -165,7 +174,11 @@ change is one of these, paths from the top of the repository:
 - `Cargo.lock`: the package's own entry (its name, no `source`) goes up to an X.Y.Z version on its own line; every
   other entry and key is equal.
 - `README.md`: lines that differ only in the package's `name@X.Y.Z` pins, each going up.
-- `binary.json`, `CHANGELOG.md` and `changelog.d/*.md`: anything.
+- `binary.json`: added or changed to exactly the copy `--binary-json <rev>:<path>` names, such as the release tag's
+  (`v0.4.0:binary.json`). A tool may read it to choose which binary to download and run, so without the option any
+  change to it is `only=false`. The copy is read even when the diff doesn't touch `binary.json`, and one that can't be
+  read is an error.
+- `CHANGELOG.md` and `changelog.d/*.md`: anything.
 
 No file may change its mode, and none added or changed may be a symbolic link. Anything else, nothing at all included,
 is `only=false`, and CI runs in full.
@@ -176,7 +189,7 @@ is `only=false`, and CI runs in full.
 | --- | --- |
 | 0 | Decided, or the versions agree; also `refuse`, `wait` and `only=false` |
 | 1 | `check`: the versions disagree |
-| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written |
+| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge

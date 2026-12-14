@@ -27,10 +27,36 @@ pub enum RunStatus {
     Running,
     /// Finished, and every job passed.
     Success,
-    /// Finished, and a job failed or was cancelled.
+    /// Finished, any way but success: failed, cancelled, timed out, skipped and the rest.
     Failure,
     /// It can't be read.
     Unknown,
+}
+
+/// GitHub's run statuses that mean it hasn't finished.
+const RUNNING: [&str; 6] = ["running", "queued", "in_progress", "waiting", "requested", "pending"];
+/// GitHub's conclusions of a run that finished other than with success.
+const FAILED: [&str; 8] = ["failure", "cancelled", "timed_out", "startup_failure", "neutral", "skipped", "stale", "action_required"];
+
+impl std::str::FromStr for RunStatus {
+    type Err = Error;
+
+    /// A GitHub run's status, or its conclusion once it is `completed`; `unknown` when it can't be read.
+    fn from_str(s: &str) -> Result<Self, Error> {
+        Ok(match s {
+            "success" => RunStatus::Success,
+            "unknown" => RunStatus::Unknown,
+            s if RUNNING.contains(&s) => RunStatus::Running,
+            s if FAILED.contains(&s) => RunStatus::Failure,
+            other => {
+                return Err(Error(format!(
+                    "run status `{other}` isn't one of GitHub's ({}, success, {}) or unknown",
+                    RUNNING.join(", "),
+                    FAILED.join(", ")
+                )));
+            }
+        })
+    }
 }
 
 /// What `lock` decides from. What a case doesn't need may be `None`; one that it needs is an error.
@@ -189,6 +215,21 @@ mod tests {
         assert!(err(facts(Owner::Run(3), None, Some(true), Some(true))).contains("--owner-status"));
         assert!(err(facts(Owner::Run(3), Some(Success), None, Some(true))).contains("--tagged"));
         assert!(err(facts(Owner::Run(3), Some(Success), Some(true), None)).contains("--main-past"));
+    }
+
+    #[test]
+    fn every_github_status_and_conclusion_is_read() {
+        for s in ["running", "queued", "in_progress", "waiting", "requested", "pending"] {
+            assert_eq!(s.parse::<RunStatus>().unwrap(), Running, "{s}");
+        }
+        assert_eq!("success".parse::<RunStatus>().unwrap(), Success);
+        for s in ["failure", "cancelled", "timed_out", "startup_failure", "neutral", "skipped", "stale", "action_required"] {
+            assert_eq!(s.parse::<RunStatus>().unwrap(), Failure, "{s}");
+        }
+        assert_eq!("unknown".parse::<RunStatus>().unwrap(), Unknown);
+        for s in ["", "completed", "Success", "done", " success"] {
+            assert!(s.parse::<RunStatus>().is_err(), "{s:?}");
+        }
     }
 
     #[test]

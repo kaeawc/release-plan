@@ -8,7 +8,9 @@
 //! - `Cargo.lock`: the version of the package's own entry (its name, no `source`) goes up to an X.Y.Z version, on its
 //!   own line; every other entry and key is equal.
 //! - `README.md`: lines that differ only in the package's `name@X.Y.Z` pins, each going up.
-//! - `binary.json`, `CHANGELOG.md` and `changelog.d/*.md`: anything.
+//! - `binary.json`: added or changed to exactly the copy the caller gives, such as the release tag's. Without one, any
+//!   change to it is not a bump: a tool can read it to choose what it downloads and runs.
+//! - `CHANGELOG.md` and `changelog.d/*.md`: anything.
 //!
 //! No file may change its mode, and none that is added or changed may be a symbolic link. Anything else, nothing at
 //! all included, is not a bump.
@@ -22,7 +24,7 @@ use crate::manifest;
 pub(crate) const MAX_LOCK_BYTES: usize = 16 << 20;
 
 const SYMLINK: &str = "120000";
-const FREE: [&str; 2] = ["binary.json", "CHANGELOG.md"];
+const BINARY_JSON: &str = "binary.json";
 
 /// A file the diff changes, as `git diff --raw` lists it.
 #[derive(Clone, Debug, Default)]
@@ -37,21 +39,22 @@ pub struct Change {
     pub new_mode: String,
     /// The text before. Only that of `Cargo.toml`, `Cargo.lock` and `README.md` is read.
     pub old: String,
-    /// The text after, read as `old` is.
+    /// The text after. Only that of `Cargo.toml`, `Cargo.lock`, `README.md` and `binary.json` is read.
     pub new: String,
 }
 
 /// `None` if `changes` only move versions, else the first reason they don't. `name` is the package's: without it, a
-/// change to `Cargo.lock` or `README.md` is not a bump.
-pub fn why_not(changes: &[Change], name: Option<&str>) -> Option<String> {
+/// change to `Cargo.lock` or `README.md` is not a bump. `binary_json` is the text `binary.json` may be added or changed
+/// to, such as the release tag's copy: without it, a change to `binary.json` is not a bump.
+pub fn why_not(changes: &[Change], name: Option<&str>, binary_json: Option<&str>) -> Option<String> {
     if changes.is_empty() {
         return Some("it changes nothing".into());
     }
-    changes.iter().find_map(|c| why_not_one(c, name))
+    changes.iter().find_map(|c| why_not_one(c, name, binary_json))
 }
 
 #[expect(clippy::case_sensitive_file_extension_comparisons, reason = "git's paths are exact: `X.MD` is another file")]
-fn why_not_one(c: &Change, name: Option<&str>) -> Option<String> {
+fn why_not_one(c: &Change, name: Option<&str>, binary_json: Option<&str>) -> Option<String> {
     let path = c.path.as_str();
     let (status, old_mode, new_mode) = (c.status, c.old_mode.as_str(), c.new_mode.as_str());
     if status == 'M' && old_mode != new_mode {
@@ -60,7 +63,15 @@ fn why_not_one(c: &Change, name: Option<&str>) -> Option<String> {
     if (status == 'A' || status == 'M') && new_mode == SYMLINK {
         return Some(format!("{path}: a symbolic link"));
     }
-    let free = FREE.contains(&path) || path.strip_prefix("changelog.d/").is_some_and(|f| f.ends_with(".md") && !f.contains('/'));
+    if path == BINARY_JSON {
+        return match (status, binary_json) {
+            ('A' | 'M', Some(want)) if c.new == want => None,
+            ('A' | 'M', Some(_)) => Some(format!("{path}: not the copy it must equal")),
+            (_, Some(_)) => Some(format!("{path}: {status}")),
+            (_, None) => Some(format!("{path}: changed, and no copy was given that it must equal")),
+        };
+    }
+    let free = path == "CHANGELOG.md" || path.strip_prefix("changelog.d/").is_some_and(|f| f.ends_with(".md") && !f.contains('/'));
     if free {
         return if matches!(status, 'A' | 'M' | 'D') { None } else { Some(format!("{path}: {status}")) };
     }
@@ -204,7 +215,7 @@ fn pins_moved_up(old: &str, new: &str, name: &str) -> bool {
     up && masked(old, &a) == masked(new, &b)
 }
 
-fn readme_ok(old: &str, new: &str, name: &str) -> bool {
+pub(crate) fn readme_ok(old: &str, new: &str, name: &str) -> bool {
     let (a, b): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
     a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x == y || pins_moved_up(x, y, name))
 }
@@ -217,6 +228,9 @@ mod tests {
         "[package]\nname = \"my-tool\"\nversion = \"{}\"\nedition = \"2024\"\n\n[dependencies]\nclap = { version = \"4\" }\n";
     pub(crate) const LOCK: &str = "version = 4\n\n[[package]]\nname = \"clap\"\nversion = \"4.5.0\"\n\n[[package]]\nname = \"my-tool\"\nversion = \"{}\"\ndependencies = [\n \"clap\",\n]\n";
     pub(crate) const README: &str = "# my-tool\n\n    cargo binstall my-tool@{}\n\nAnswers in under a second.\n";
+
+    /// The release tag's `binary.json`.
+    const BINARY: &str = "{\"version\": \"0.4.0\"}\n";
 
     pub(crate) fn fill(template: &str, version: &str) -> String {
         template.replace("{}", version)
@@ -235,20 +249,20 @@ mod tests {
             change("Cargo.toml", &fill(MANIFEST, "0.4.0"), &fill(MANIFEST, "0.4.1")),
             change("Cargo.lock", &fill(LOCK, "0.4.0"), &fill(LOCK, "0.4.1")),
             change("README.md", &fill(README, "0.3.0"), &fill(README, "0.4.0")),
-            change("binary.json", "{\"version\": \"0.3.0\"}\n", "{\"version\": \"0.4.0\"}\n"),
+            change("binary.json", "{\"version\": \"0.3.0\"}\n", BINARY),
             changed('A', "CHANGELOG.md", "", "## 0.4.0\n- a fix\n", ("000000", "100644")),
             changed('D', "changelog.d/fix.fixed.md", "- a fix\n", "", ("100644", "000000")),
         ]
     }
 
     fn refused(changes: &[Change], path: &str) {
-        let why = why_not(changes, Some("my-tool"));
+        let why = why_not(changes, Some("my-tool"), Some(BINARY));
         assert!(why.as_deref().is_some_and(|w| w.starts_with(path)), "{path}: {why:?} for {changes:?}");
     }
 
     #[test]
     fn only_versions_is_only_a_bump() {
-        assert_eq!(why_not(&the_bump(), Some("my-tool")), None);
+        assert_eq!(why_not(&the_bump(), Some("my-tool"), Some(BINARY)), None);
     }
 
     #[test]
@@ -277,7 +291,7 @@ mod tests {
             |a: &str, b: &str| format!("[package]\nname = \"my-tool\"\nversion = \"{a}\"\n  [dependencies.serde]\nversion = \"{b}\"\n");
         let old = manifest("0.4.0", "1.0.0");
         refused(&[change("Cargo.toml", &old, &manifest("0.4.1", "1.0.200"))], "Cargo.toml");
-        assert_eq!(why_not(&[change("Cargo.toml", &old, &manifest("0.4.1", "1.0.0"))], Some("my-tool")), None);
+        assert_eq!(why_not(&[change("Cargo.toml", &old, &manifest("0.4.1", "1.0.0"))], Some("my-tool"), None), None);
     }
 
     #[test]
@@ -297,7 +311,11 @@ mod tests {
         }
         // Spelled another way, the same version: not up either.
         let quoted = fill(MANIFEST, "0.4.0").replace("\"0.4.0\"", "'0.4.0'");
-        assert_eq!(why_not(&[change("Cargo.toml", &fill(MANIFEST, "0.4.0"), &quoted)], Some("my-tool")), None, "a version line, unchanged");
+        assert_eq!(
+            why_not(&[change("Cargo.toml", &fill(MANIFEST, "0.4.0"), &quoted)], Some("my-tool"), None),
+            None,
+            "a version line, unchanged"
+        );
         // A version that wasn't there before isn't one that went up.
         let added = "[package]\nname = \"my-tool\"\nversion = \"1.0.0\"\n";
         refused(&[change("Cargo.toml", "[package]\nname = \"my-tool\"\nversion = { workspace = true }\n", added)], "Cargo.toml");
@@ -320,7 +338,7 @@ mod tests {
     fn a_workspace_package_version_is_a_bump() {
         let old = format!("[workspace]\nmembers = [\".\"]\n\n[workspace.package]\nversion = \"0.4.0\"\n\n{}", fill(MANIFEST, "0.4.0"));
         let new = old.replace("\"0.4.0\"", "\"0.4.1\"");
-        assert_eq!(why_not(&[change("Cargo.toml", &old, &new)], Some("my-tool")), None);
+        assert_eq!(why_not(&[change("Cargo.toml", &old, &new)], Some("my-tool"), None), None);
     }
 
     #[test]
@@ -344,8 +362,8 @@ mod tests {
         }
         // Without the package's name, no entry is its own.
         let lock = change("Cargo.lock", &old, &fill(LOCK, "0.4.1"));
-        assert!(why_not(std::slice::from_ref(&lock), None).is_some());
-        assert!(why_not(&[lock], Some("clap")).is_some());
+        assert!(why_not(std::slice::from_ref(&lock), None, None).is_some());
+        assert!(why_not(&[lock], Some("clap"), None).is_some());
     }
 
     #[test]
@@ -361,7 +379,7 @@ mod tests {
         ] {
             refused(&[change("README.md", &old, &new)], "README.md");
         }
-        assert!(why_not(&[change("README.md", &old, &fill(README, "0.4.0"))], None).is_some(), "no name, no pins");
+        assert!(why_not(&[change("README.md", &old, &fill(README, "0.4.0"))], None, None).is_some(), "no name, no pins");
     }
 
     #[test]
@@ -377,12 +395,36 @@ mod tests {
         refused(&[changed('A', "Cargo.toml", "", "x", ("000000", "100644"))], "Cargo.toml");
         refused(&[changed('A', "changelog.d/sub/x.md", "", "x", ("000000", "100644"))], "changelog.d/sub/x.md");
         // Deleting a link that was there is fine in the free files.
-        assert_eq!(why_not(&[changed('D', "CHANGELOG.md", "x", "", (SYMLINK, "000000"))], Some("my-tool")), None);
+        assert_eq!(why_not(&[changed('D', "CHANGELOG.md", "x", "", (SYMLINK, "000000"))], Some("my-tool"), None), None);
+    }
+
+    /// ci-setup's `index.js` reads `binary.json` to choose which binary it downloads and checks: tinkworks/release-plan#48.
+    #[test]
+    fn binary_json_must_be_the_copy_given() {
+        let bump = |status: char, new: &str, modes: (&str, &str)| changed(status, "binary.json", "{}\n", new, modes);
+        let ok = |c: Change, want: Option<&str>| why_not(&[c], Some("my-tool"), want);
+        assert_eq!(ok(change("binary.json", "{}\n", BINARY), Some(BINARY)), None);
+        assert_eq!(ok(bump('A', BINARY, ("000000", "100644")), Some(BINARY)), None);
+        let evil = "{\"version\": \"0.4.0\", \"url\": \"https://evil\"}\n";
+        for (c, want) in [
+            (change("binary.json", "{}\n", BINARY), None),
+            (change("binary.json", "{}\n", evil), None),
+            (change("binary.json", "{}\n", evil), Some(BINARY)),
+            (change("binary.json", "{}\n", &BINARY.replace('\n', "")), Some(BINARY)),
+            (bump('D', "", ("100644", "000000")), Some(BINARY)),
+            (bump('M', BINARY, ("100644", "100755")), Some(BINARY)),
+            (bump('M', BINARY, (SYMLINK, SYMLINK)), Some(BINARY)),
+        ] {
+            assert!(ok(c.clone(), want).is_some_and(|w| w.starts_with("binary.json")), "{c:?} {want:?}");
+        }
+        let mut changes = the_bump();
+        changes.retain(|c| c.path != "binary.json");
+        assert_eq!(why_not(&changes, Some("my-tool"), None), None, "binary.json unchanged needs no copy");
     }
 
     #[test]
     fn nothing_is_not_a_bump() {
-        assert_eq!(why_not(&[], Some("my-tool")).as_deref(), Some("it changes nothing"));
+        assert_eq!(why_not(&[], Some("my-tool"), None).as_deref(), Some("it changes nothing"));
     }
 
     #[test]
@@ -449,7 +491,7 @@ mod tests {
                 let mut deps = Rng::new(seed);
                 let new = files(&mut deps, &to, &pin_to, workspace);
                 let bump = changes(&old, &new);
-                assert_eq!(why_not(&bump, Some("my-tool")), None, "seed {seed}: {bump:?}");
+                assert_eq!(why_not(&bump, Some("my-tool"), None), None, "seed {seed}: {bump:?}");
 
                 // One more edit, to one of the files.
                 let which = rng.index(3);
@@ -486,7 +528,7 @@ mod tests {
                     assert_ne!(&edit, text, "seed {seed}: an edit that changes nothing");
                     let mut more = new.clone();
                     more[which] = edit;
-                    assert!(why_not(&changes(&old, &more), Some("my-tool")).is_some(), "seed {seed}: {}", more[which]);
+                    assert!(why_not(&changes(&old, &more), Some("my-tool"), None).is_some(), "seed {seed}: {}", more[which]);
                 }
             }
         }

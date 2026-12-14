@@ -97,7 +97,8 @@ enum Cmd {
         /// The run id the lock names, `none` when there is no lock, `unknown` when it names none.
         #[arg(long)]
         owner: String,
-        /// The owner run's state: running, success, failure, cancelled or unknown (it can't be read).
+        /// The owner run's status as GitHub gives it, or its conclusion once completed (queued, success, failure,
+        /// cancelled and the rest); unknown when it can't be read.
         #[arg(long)]
         owner_status: Option<String>,
         /// Whether the tag of the version at the lock's C exists, on C or its pin child.
@@ -122,6 +123,10 @@ enum Cmd {
         base: String,
         #[arg(long)]
         head: String,
+        /// The copy binary.json must equal if the diff adds or changes it, as `<rev>:<path>`, such as
+        /// `v0.4.0:binary.json`. Without it, a change to binary.json is not only versions.
+        #[arg(long, value_name = "REV:PATH")]
+        binary_json: Option<String>,
     },
 }
 
@@ -184,15 +189,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 "unknown" => lock::Owner::Unknown,
                 id => lock::Owner::Run(id.parse().with_context(|| format!("--owner `{id}` isn't a run id, none or unknown"))?),
             };
-            let status = owner_status
-                .map(|s| match s.as_str() {
-                    "running" => Ok(lock::RunStatus::Running),
-                    "success" => Ok(lock::RunStatus::Success),
-                    "failure" | "cancelled" => Ok(lock::RunStatus::Failure),
-                    "unknown" => Ok(lock::RunStatus::Unknown),
-                    other => Err(anyhow::anyhow!("--owner-status `{other}` isn't running, success, failure, cancelled or unknown")),
-                })
-                .transpose()?;
+            let status = owner_status.map(|s| s.parse::<lock::RunStatus>()).transpose().context("--owner-status")?;
             let main_past = match held {
                 Some(held) => Some(manifest::version(&read(&root.join("Cargo.toml"))?).context("Cargo.toml")? > held),
                 None => main_past,
@@ -201,7 +198,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Bump { released } => bump_files(root, &released),
-        Cmd::Scope { base, head } => only_versions(root, &base, &head),
+        Cmd::Scope { base, head, binary_json } => only_versions(root, &base, &head, binary_json.as_deref()),
         command => release_event(root, command),
     }
 }
@@ -258,7 +255,8 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Writes main's next version after `released` into Cargo.toml and Cargo.lock, and `released` into the README's pins.
+/// Writes main's next version after `released` into Cargo.toml and Cargo.lock, and `released` into the README's pins
+/// that are below it.
 fn bump_files(root: &Path, released: &Version) -> anyhow::Result<ExitCode> {
     let text = read(&root.join("Cargo.toml"))?;
     let main = manifest::version(&text).context("Cargo.toml")?;
@@ -270,7 +268,7 @@ fn bump_files(root: &Path, released: &Version) -> anyhow::Result<ExitCode> {
         files.push(("Cargo.lock", lock, new));
     }
     if let Some(readme) = read_if_there(&root.join("README.md"))? {
-        let new = bump::readme(&readme, &name, released);
+        let new = bump::readme(&readme, &name, released).context("README.md")?;
         files.push(("README.md", readme, new));
     }
     // Everything is worked out before anything is written.
@@ -291,8 +289,17 @@ fn read_if_there(path: &Path) -> anyhow::Result<Option<String>> {
     }
 }
 
-/// Prints whether the diff from `base` to `head` only moves versions.
-fn only_versions(root: &Path, base: &str, head: &str) -> anyhow::Result<ExitCode> {
+/// Prints whether the diff from `base` to `head` only moves versions, `binary.json` changing only to the copy at
+/// `binary_json`, a `<rev>:<path>`.
+fn only_versions(root: &Path, base: &str, head: &str, binary_json: Option<&str>) -> anyhow::Result<ExitCode> {
+    // Read whether or not the diff needs it, so a copy that isn't there is never hidden.
+    let binary_json = match binary_json {
+        Some(spec) => {
+            ensure!(spec.contains(':') && !spec.starts_with('-'), "--binary-json `{spec}` isn't `<rev>:<path>`");
+            Some(git(root, &["cat-file", "blob", spec]).with_context(|| format!("--binary-json `{spec}`"))?)
+        }
+        None => None,
+    };
     let raw = git(root, &["diff", "--raw", "--no-renames", "--no-abbrev", "-z", "--end-of-options", base, head, "--"])?;
     let fields: Vec<&str> = raw.split_terminator('\0').collect();
     let mut changes = Vec::new();
@@ -303,15 +310,18 @@ fn only_versions(root: &Path, base: &str, head: &str) -> anyhow::Result<ExitCode
         let status = status.chars().next().context("git diff --raw: no status")?;
         let mut change =
             scope::Change { status, path: (*path).to_owned(), old_mode: old_mode.into(), new_mode: new_mode.into(), ..Default::default() };
-        // Only these are read, and only when they change in place.
+        // Only these are read, and only when they change in place; binary.json also when it is added.
         if status == 'M' && ["Cargo.toml", "Cargo.lock", "README.md"].contains(path) {
             change.old = git(root, &["cat-file", "blob", old_blob])?;
+            change.new = git(root, &["cat-file", "blob", new_blob])?;
+        }
+        if matches!(status, 'A' | 'M') && *path == "binary.json" && binary_json.is_some() {
             change.new = git(root, &["cat-file", "blob", new_blob])?;
         }
         changes.push(change);
     }
     let name = git(root, &["show", "--end-of-options", &format!("{head}:Cargo.toml")]).ok().and_then(|t| manifest::name(&t).ok().flatten());
-    let why = scope::why_not(&changes, name.as_deref());
+    let why = scope::why_not(&changes, name.as_deref(), binary_json.as_deref());
     println!("only={}", why.is_none());
     println!("why={}", why.as_deref().unwrap_or("only versions move").replace(['\r', '\n'], " "));
     Ok(ExitCode::SUCCESS)

@@ -472,6 +472,16 @@ fn lock_decides_from_flags() {
     assert_eq!(lock(&["--owner", "3"]), (Some(2), String::new()));
     assert_eq!(lock(&["--owner", "someone"]).0, Some(2));
     assert_eq!(lock(&["--owner", "3", "--owner-status", "done"]).0, Some(2));
+    // Every status and conclusion GitHub gives a run: not finished, or finished other than with success.
+    for status in ["queued", "in_progress", "waiting", "requested", "pending"] {
+        assert_eq!(other(status, "true", "true").as_deref(), Some("action=refuse"), "{status}");
+    }
+    for status in ["timed_out", "startup_failure", "neutral", "skipped", "stale", "action_required"] {
+        assert_eq!(other(status, "false", "false").as_deref(), Some("action=delete"), "{status}");
+        assert_eq!(other(status, "true", "true").as_deref(), Some("action=rerun-failed"), "{status}");
+    }
+    let (code, out) = lock(&["--owner", "3", "--owner-status", "unknown", "--tagged", "true", "--main-past", "true"]);
+    assert_eq!((code, out.lines().next()), (Some(0), Some("action=refuse")), "an owner that can't be read");
 }
 
 const MANIFEST: &str =
@@ -536,6 +546,41 @@ fn bump_keeps_a_version_main_raised_and_refuses_what_it_cant_write() {
     let readme = std::fs::read_to_string(root.join("README.md")).expect("read");
     assert_eq!(release_plan(&root, &["bump", "--released", "0.5.0"]), (Some(2), String::new()));
     assert_eq!(std::fs::read_to_string(root.join("README.md")).expect("read"), readme);
+}
+
+/// An older release's bump, written after a newer one's merged: tinkworks/release-plan#48.
+#[test]
+fn bump_never_lowers_a_readme_pin() {
+    let root = tool("bump-pins", "0.5.1", "0.5.0");
+    assert_eq!(release_plan(&root, &["bump", "--released", "0.4.0"]), (Some(0), "version=0.5.1\nchanged=\n".into()));
+    assert_eq!(std::fs::read_to_string(root.join("README.md")).expect("read"), README.replace("{}", "0.5.0"));
+}
+
+/// ci-setup's `index.js` reads binary.json to choose which binary to download: tinkworks/release-plan#48.
+#[test]
+fn scope_takes_binary_json_only_as_the_copy_given() {
+    let root = tool("scope-binary", "0.4.0", "0.3.0");
+    let write = |text: &str, message: &str| {
+        std::fs::write(root.join("binary.json"), text).expect("write");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", message]);
+    };
+    let scope = |extra: &[&str]| release_plan(&root, &[&["scope", "--base", "HEAD^", "--head", "HEAD"], extra].concat());
+    write("{\"version\": \"0.4.0\"}\n", "the release's binary.json");
+    git(&root, &["tag", "v0.4.0"]);
+    assert_eq!(scope(&["--binary-json", "v0.4.0:binary.json"]), (Some(0), "only=true\nwhy=only versions move\n".into()));
+    let unchecked = "only=false\nwhy=binary.json: changed, and no copy was given that it must equal\n";
+    assert_eq!(scope(&[]), (Some(0), unchecked.into()));
+    write("{\"version\": \"0.4.0\", \"url\": \"https://example.invalid\"}\n", "another binary");
+    assert_eq!(
+        scope(&["--binary-json", "v0.4.0:binary.json"]),
+        (Some(0), "only=false\nwhy=binary.json: not the copy it must equal\n".into())
+    );
+    // A copy that can't be read is an error, even when the diff doesn't need it.
+    for bad in ["v0.4.0", "v0.4.0:missing.json", "no-such-tag:binary.json"] {
+        assert_eq!(scope(&["--binary-json", bad]), (Some(2), String::new()), "{bad}");
+    }
+    assert_eq!(scope(&["--binary-json=-p:binary.json"]), (Some(2), String::new()), "never an option for git");
 }
 
 #[cfg(unix)]
