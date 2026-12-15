@@ -21,7 +21,7 @@ required-features = ["cli"]
 # The command needs `cli`; without it, what is left is the library.
 [features]
 default = ["cli"]
-cli = ["dep:anyhow", "dep:clap", "dep:ring", "dep:rustls", "dep:serde_json", "dep:ureq"]
+cli = ["dep:anyhow", "dep:clap", "dep:ring", "dep:rustls", "dep:serde_json", "dep:signal-hook", "dep:ureq"]
 
 [dependencies]
 anyhow = { version = "1", optional = true }
@@ -34,6 +34,8 @@ semver = "1"
 serde_json = { version = "1", optional = true, default-features = false, features = ["std"] }
 # The command's `publish` reads the crates.io index over HTTPS; std has no TLS.
 ureq = { version = "3.6", optional = true, default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# `publish-crate` must revoke its token when interrupted; std can't notice a signal it isn't killed by.
+signal-hook = { version = "0.4", optional = true, default-features = false }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 # toml's own lexer, to refuse what would end the process in its parser.
 toml_parser = { version = "1.1.7", default-features = false }

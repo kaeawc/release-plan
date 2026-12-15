@@ -163,6 +163,24 @@ enum Cmd {
         #[arg(long = "index", value_name = "URL_OR_DIR", default_value = "https://index.crates.io", global = true)]
         index: String,
     },
+    /// Publish one crate by crates.io trusted publishing: exchange the workflow's OIDC token for a short-lived
+    /// crates.io token, publish with it, and revoke it on every exit — including a failed publish and an interrupt.
+    /// A version already on crates.io does nothing.
+    PublishCrate {
+        /// The crate to publish.
+        #[arg(long)]
+        name: String,
+        /// The version to publish.
+        #[arg(long, value_name = "VERSION")]
+        version: semver::Version,
+        /// The crates.io API base.
+        #[arg(long = "api", value_name = "URL", default_value = "https://crates.io/api/v1")]
+        api: String,
+        /// The OIDC token endpoint; `$ACTIONS_ID_TOKEN_REQUEST_URL` when unset. Its request token comes from
+        /// `$ACTIONS_ID_TOKEN_REQUEST_TOKEN`, never a flag, so neither secret is in a process list.
+        #[arg(long = "token-url", value_name = "URL")]
+        token_url: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -335,6 +353,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Changelog { action } => changelog(root, action),
         Cmd::Gather { action } => gather_facts(root, action),
         Cmd::Publish { action, index } => publish_command(root, action, &index),
+        Cmd::PublishCrate { name, version, api, token_url } => publish_crate(root, &name, &version, &api, token_url.as_deref()),
         command => release_event(root, command),
     }
 }
@@ -382,7 +401,8 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
         | Cmd::Scope { .. }
         | Cmd::Changelog { .. }
         | Cmd::Gather { .. }
-        | Cmd::Publish { .. } => {
+        | Cmd::Publish { .. }
+        | Cmd::PublishCrate { .. } => {
             unreachable!("`run` decides these")
         }
     };
@@ -953,6 +973,130 @@ fn cargo_run(root: &Path, cargo: &str, args: &[String], what: &str) -> anyhow::R
     eprint!("{}", String::from_utf8_lossy(&out.stderr));
     ensure!(out.status.success(), "{what} failed with {}", out.status);
     Ok(())
+}
+
+/// Revokes a minted crates.io token when it goes out of scope, whatever the scope ends by: the workflow's exit
+/// trap, with the same warning when the revoke itself fails (the token expires on its own within 30 minutes).
+struct Revoke {
+    agent: ureq::Agent,
+    api: String,
+    token: String,
+    armed: bool,
+}
+
+impl Revoke {
+    fn fire(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let revoked = self
+            .agent
+            .delete(format!("{}/trusted_publishing/tokens", self.api.trim_end_matches('/')))
+            .header("authorization", format!("Bearer {}", self.token))
+            .call()
+            .map(|res| res.status().is_success());
+        if !revoked.unwrap_or(false) {
+            eprintln!("warning: could not revoke the crates.io token; it expires on its own within 30 minutes");
+        }
+    }
+}
+
+impl Drop for Revoke {
+    fn drop(&mut self) {
+        self.fire();
+    }
+}
+
+/// One crates.io/OIDC API call: `(status, body)`, the body bounded, every status handed back to look at. The
+/// authorization value is a header here and in no error: errors name the call's purpose only.
+fn api_call(what: &str, call: impl FnOnce() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> anyhow::Result<(u16, String)> {
+    let mut res = call().with_context(|| format!("{what}: is the network and the address right?"))?;
+    let status = res.status().as_u16();
+    let body =
+        res.body_mut().with_config().limit(16 << 20).read_to_string().with_context(|| format!("{what}: its answer can't be read"))?;
+    Ok((status, body))
+}
+
+/// `publish-crate`: skip what's out (or not on crates.io at all — trusted publishing can't create a crate), mint a
+/// token from the workflow's OIDC JWT, publish with it in the environment only, and revoke it on every exit.
+fn publish_crate(root: &Path, name: &str, version: &Version, api: &str, token_url: Option<&str>) -> anyhow::Result<ExitCode> {
+    let agent = http_agent();
+    let api = api.trim_end_matches('/');
+    let (status, body) = api_call("ask crates.io about the crate", || agent.get(format!("{api}/crates/{name}")).call())?;
+    match status {
+        404 => {
+            println!("::warning::{name} isn't on crates.io yet: publish the first version by hand, then add the trusted publisher");
+            return Ok(ExitCode::SUCCESS);
+        }
+        200 => {}
+        code => bail!("crates.io answered {code} for {name}"),
+    }
+    if publish::crate_has_version(&body, version).with_context(|| format!("read {name} from crates.io"))? {
+        println!("{name} {version} is already on crates.io");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let oidc_token = std::env::var("ACTIONS_ID_TOKEN_REQUEST_TOKEN").unwrap_or_default();
+    ensure!(
+        !oidc_token.is_empty(),
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN isn't set: publish-crate needs the workflow's OIDC token (id-token: write)"
+    );
+    let oidc_base = token_url.map(str::to_owned).or_else(|| std::env::var("ACTIONS_ID_TOKEN_REQUEST_URL").ok()).filter(|u| !u.is_empty());
+    let Some(oidc_base) = oidc_base else {
+        bail!("no OIDC token URL: pass --token-url or set ACTIONS_ID_TOKEN_REQUEST_URL");
+    };
+    let (status, body) = api_call("ask the OIDC provider for a token", || {
+        agent.get(publish::oidc_url(&oidc_base)).header("authorization", format!("bearer {oidc_token}")).call()
+    })?;
+    ensure!(status == 200, "the OIDC provider answered {status}: is id-token: write granted?");
+    let jwt = publish::oidc_value(&body).context("read the OIDC token")?;
+    let request_body = publish::token_request(&jwt)?;
+    let (status, body) = api_call("exchange the OIDC token with crates.io", || {
+        agent.post(format!("{api}/trusted_publishing/tokens")).header("content-type", "application/json").send(request_body.as_str())
+    })?;
+    drop(jwt);
+    ensure!(status == 200, "crates.io issued no token (HTTP {status}): is the trusted publisher (this repo, release.yml, crates-io) set?");
+    let token = publish::trusted_token(&body).context("crates.io issued no token: is the trusted publisher set?")?;
+    let mut revoke = Revoke { agent: agent.clone(), api: api.to_owned(), token, armed: true };
+
+    // A signal also stops cargo: whoever sent it (Ctrl-C to the process group, a timeout to this process) must
+    // not strand the token, which only the revoke on the way out spends.
+    let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, interrupted.clone())
+        .and(signal_hook::flag::register(signal_hook::consts::SIGTERM, interrupted.clone()))
+        .context("register the interrupt flag")?;
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut child = Command::new(&cargo)
+        .args(["publish", "--locked"])
+        .current_dir(root)
+        .env("CARGO_REGISTRY_TOKEN", &revoke.token)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .with_context(|| format!("start {cargo} publish"))?;
+    let outcome = loop {
+        if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Err(anyhow::anyhow!("interrupted"));
+        }
+        match child.try_wait().context("wait for cargo publish")? {
+            Some(status) => break Ok(status),
+            None => {
+                #[expect(clippy::disallowed_methods, reason = "polling a child a signal may cut short")]
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    };
+    revoke.fire();
+    if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("release-plan: interrupted: cargo publish stopped, the token is revoked");
+        return Ok(ExitCode::from(130));
+    }
+    match outcome {
+        Ok(status) if status.success() => Ok(ExitCode::SUCCESS),
+        Ok(status) => bail!("cargo publish failed with {status}"),
+        Err(e) => Err(e),
+    }
 }
 
 fn stdin_text() -> anyhow::Result<String> {
