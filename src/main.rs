@@ -1021,6 +1021,12 @@ fn api_call(what: &str, call: impl FnOnce() -> Result<ureq::http::Response<ureq:
 /// `publish-crate`: skip what's out (or not on crates.io at all — trusted publishing can't create a crate), mint a
 /// token from the workflow's OIDC JWT, publish with it in the environment only, and revoke it on every exit.
 fn publish_crate(root: &Path, name: &str, version: &Version, api: &str, token_url: Option<&str>) -> anyhow::Result<ExitCode> {
+    // Registered before anything is minted: a signal in the exchange window still stops cargo below (the loop's
+    // first check) with the token revoked, instead of stranding it.
+    let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, interrupted.clone())
+        .and(signal_hook::flag::register(signal_hook::consts::SIGTERM, interrupted.clone()))
+        .context("register the interrupt flag")?;
     let agent = http_agent();
     let api = api.trim_end_matches('/');
     let (status, body) = api_call("ask crates.io about the crate", || agent.get(format!("{api}/crates/{name}")).call())?;
@@ -1061,10 +1067,6 @@ fn publish_crate(root: &Path, name: &str, version: &Version, api: &str, token_ur
 
     // A signal also stops cargo: whoever sent it (Ctrl-C to the process group, a timeout to this process) must
     // not strand the token, which only the revoke on the way out spends.
-    let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGINT, interrupted.clone())
-        .and(signal_hook::flag::register(signal_hook::consts::SIGTERM, interrupted.clone()))
-        .context("register the interrupt flag")?;
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut child = Command::new(&cargo)
         .args(["publish", "--locked"])
