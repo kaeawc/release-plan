@@ -284,13 +284,33 @@ prints the facts `lock` and `pick` take, nothing more:
 only the reads moved. A read that fails, or an answer that isn't the shape the API gives, is exit 2 naming what
 couldn't be read — never a guess at the fact. So is there being no `gh` on the `PATH`.
 
+## Publishing to crates.io
+
+```bash
+release-plan publish list     # name version of every publishable workspace crate
+release-plan publish pending  # the ones whose version is not on the index yet
+release-plan publish package  # cargo package --locked for every publishable crate
+release-plan publish semver   # cargo semver-checks for pending crates that already have a release
+```
+
+A crate is publishable when it doesn't inherit or set `publish = false` (or name only other registries) — read from
+`cargo metadata`, not parsed out of a manifest. With none publishable every command is a no-op, so a release
+workflow runs this unconditionally. `--index` takes the sparse index's URL (default `https://index.crates.io`) or a
+local directory laid out the same way, which is how the tests run it. A crate not on the index is pending, one
+whose version is already there is skipped by name on stderr, and anything else the index or cargo answers is exit
+2 naming it: an index error must never read as "unpublished". `package` refuses a dirty tree by name (and passes
+`--allow-dirty` on a clean one, as the shell did for git-ignored generated files); `semver` skips a crate's first
+release, which has no baseline.
+
+Publishing itself is `publish-crate`'s trusted-publishing step, not this one's: these four decide and check.
+
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | 0 | Decided, or the versions agree; also `refuse`, `wait` and `only=false` |
 | 1 | `check`: the versions disagree; `changelog check` or `cut`: a fragment or the changelog is refused |
-| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read, no `CHANGELOG.md` for `changelog cut` or `section`, no `changelog.d/` for `changelog check`, a fact `gather` reads from the API that can't be read or isn't right, a bump pull request `bump --open-pr` can't commit or open |
+| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read, no `CHANGELOG.md` for `changelog cut` or `section`, no `changelog.d/` for `changelog check`, a fact `gather` reads from the API that can't be read or isn't right, a bump pull request `bump --open-pr` can't commit or open, a crates.io index lookup or cargo command `publish` runs that fails |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge
@@ -306,8 +326,9 @@ release-plan = { version = "0.3", default-features = false }
 `lock::decide`, `pick::decide`, `bump` and `scope::why_not` are the release from green, and `fragments` the changelog's
 fragments.
 Neither runs git nor reads files: gathering the facts is the caller's. Without the default features it needs only
-`semver` and `toml`; the `cli` feature the command uses adds `gather`, which reads the API's JSON answers as text, and
-`serde_json` with it. [The docs](https://docs.rs/release-plan) have an example.
+`semver` and `toml`; the `cli` feature the command uses adds `gather` and `apicommit`, which read and build the
+GitHub API's JSON, `publish`, which reads the crates.io index over HTTPS (ureq on ring, so no C build), and
+`serde_json` with them. [The docs](https://docs.rs/release-plan) have an example.
 
 A manifest can be a stranger's: one over 1 MiB, with values nested more than 32 deep or with a version of more than 255
 bytes is an error, for the command too. The TOML parser alone can run out of stack on 2 KB, which ends the process.

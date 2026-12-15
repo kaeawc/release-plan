@@ -8,7 +8,7 @@ use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 use semver::Version;
 
-use release_plan::{Changelog, Event, Policy, apicommit, bump, decide, fragments, gather, lock, manifest, pick, scope};
+use release_plan::{Changelog, Event, Policy, apicommit, bump, decide, fragments, gather, lock, manifest, pick, publish, scope};
 
 #[derive(Parser)]
 #[command(
@@ -154,6 +154,27 @@ enum Cmd {
         #[command(subcommand)]
         action: GatherCmd,
     },
+    /// Crates.io publishing, decided: which workspace crates are publishable and pending. With none publishable
+    /// every command is a no-op, so a release workflow runs this unconditionally.
+    Publish {
+        #[command(subcommand)]
+        action: PublishCmd,
+        /// The sparse index: a URL (`https://index.crates.io`), or a local directory laid out the same way.
+        #[arg(long = "index", value_name = "URL_OR_DIR", default_value = "https://index.crates.io", global = true)]
+        index: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PublishCmd {
+    /// `name version` of every publishable workspace crate.
+    List,
+    /// The publishable ones whose version is not on the index yet.
+    Pending,
+    /// `cargo package --locked` for every publishable crate, each built from its `.crate`.
+    Package,
+    /// `cargo semver-checks` for pending crates that already have a release, the baseline.
+    Semver,
 }
 
 #[derive(Subcommand)]
@@ -313,6 +334,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Scope { base, head, binary_json } => only_versions(root, &base, &head, binary_json.as_deref()),
         Cmd::Changelog { action } => changelog(root, action),
         Cmd::Gather { action } => gather_facts(root, action),
+        Cmd::Publish { action, index } => publish_command(root, action, &index),
         command => release_event(root, command),
     }
 }
@@ -354,7 +376,13 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
             );
             (Event::PullRequest { release: branch.starts_with(&release_prefix), build_change, before, tagged, policy }, changelog)
         }
-        Cmd::Pick { .. } | Cmd::Lock { .. } | Cmd::Bump { .. } | Cmd::Scope { .. } | Cmd::Changelog { .. } | Cmd::Gather { .. } => {
+        Cmd::Pick { .. }
+        | Cmd::Lock { .. }
+        | Cmd::Bump { .. }
+        | Cmd::Scope { .. }
+        | Cmd::Changelog { .. }
+        | Cmd::Gather { .. }
+        | Cmd::Publish { .. } => {
             unreachable!("`run` decides these")
         }
     };
@@ -782,6 +810,149 @@ fn gh_checked(out: std::process::Output, args: &[&str]) -> anyhow::Result<String
         bail!("gh {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
     String::from_utf8(out.stdout).with_context(|| format!("gh {}: not UTF-8", args.join(" ")))
+}
+
+/// `publish list|pending|package|semver`: the workspace's publishable crates from `cargo metadata`, and for the
+/// last three, what the sparse index already has. An index error stops the run — never a guess that a crate is
+/// unpublished — and a 404 is the one fact that reads as "not there".
+fn publish_command(root: &Path, action: PublishCmd, index: &str) -> anyhow::Result<ExitCode> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let manifest = root.join("Cargo.toml");
+    let out = run_cargo(root, &cargo, &["metadata", "--no-deps", "--format-version", "1", "--manifest-path", &manifest.to_string_lossy()])
+        .context("read the workspace with cargo metadata")?;
+    ensure!(out.status.success(), "cargo metadata: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let crates = publish::metadata(&String::from_utf8_lossy(&out.stdout)).context("cargo metadata")?;
+    let print = |krate: &publish::Crate| println!("{} {}", krate.name, krate.version);
+    match action {
+        PublishCmd::List => crates.iter().for_each(print),
+        PublishCmd::Pending => {
+            for pending in pending_crates(root, &crates, index)? {
+                println!("{} {}", pending.name, pending.version);
+            }
+        }
+        PublishCmd::Package => {
+            if crates.is_empty() {
+                println!("no publishable crates; nothing to package");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let mut args: Vec<String> = vec!["package".into(), "--locked".into()];
+            if let Some(flag) = dirty_flag(root)? {
+                args.push(flag);
+            }
+            for krate in &crates {
+                args.extend(["-p".into(), krate.name.clone()]);
+            }
+            cargo_run(root, &cargo, &args, "cargo package")?;
+        }
+        PublishCmd::Semver => {
+            let selected: Vec<_> = pending_crates(root, &crates, index)?.into_iter().filter(|p| p.has_earlier).collect();
+            if selected.is_empty() {
+                println!("no pending crate has an earlier release; nothing to check");
+                return Ok(ExitCode::SUCCESS);
+            }
+            for pending in &selected {
+                cargo_run(
+                    root,
+                    &cargo,
+                    &["semver-checks".into(), "check-release".into(), "-p".into(), pending.name.clone()],
+                    &format!("cargo semver-checks for {}", pending.name),
+                )?;
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The pending crates, naming each already-published one as it is skipped, as the shell did.
+fn pending_crates(root: &Path, crates: &[publish::Crate], index: &str) -> anyhow::Result<Vec<publish::Pending>> {
+    let agent = index.contains("://").then(http_agent);
+    let mut pending = Vec::new();
+    for krate in crates {
+        let text = index_text(root, index, &krate.name, agent.as_ref()).with_context(|| format!("look up {} on the index", krate.name))?;
+        let published = publish::published_versions(&text).with_context(|| format!("look up {} on the index", krate.name))?;
+        match publish::pending(krate, &published) {
+            Some(pending_crate) => pending.push(pending_crate),
+            None => eprintln!("{} {} is already on the index; skipping", krate.name, krate.version),
+        }
+    }
+    Ok(pending)
+}
+
+/// A crate's index file: from a local directory laid out like the index, or over HTTPS. A missing file and a 404
+/// are both empty — not on the index — and everything else is an error.
+fn index_text(root: &Path, index: &str, name: &str, agent: Option<&ureq::Agent>) -> anyhow::Result<String> {
+    let path = publish::index_path(name);
+    let Some(agent) = agent else {
+        return Ok(read_if_there(&root.join(index).join(&path))?.unwrap_or_default());
+    };
+    let url = format!("{}/{path}", index.trim_end_matches('/'));
+    let mut last = String::new();
+    for attempt in 1..=3 {
+        match agent.get(&url).call() {
+            Ok(mut res) if res.status().as_u16() == 200 => {
+                return res
+                    .body_mut()
+                    .with_config()
+                    .limit(16 << 20)
+                    .read_to_string()
+                    .map_err(|e| anyhow::anyhow!("index lookup for {name}: {e}"));
+            }
+            Ok(res) if res.status().as_u16() == 404 => return Ok(String::new()),
+            Ok(res) => last = format!("index lookup for {name} returned HTTP {}", res.status().as_u16()),
+            Err(e) => last = format!("index lookup for {name}: {e}"),
+        }
+        if attempt < 3 {
+            #[expect(clippy::disallowed_methods, reason = "a server that just failed needs a moment")]
+            std::thread::sleep(std::time::Duration::from_millis(100 * u64::try_from(attempt * attempt).unwrap_or(1)));
+        }
+    }
+    bail!("{last}")
+}
+
+/// An HTTP client whose TLS is ring's, answering every status to look at, as ci-setup's does.
+fn http_agent() -> ureq::Agent {
+    use std::sync::Arc;
+    use ureq::tls::{RootCerts, TlsConfig};
+    #[expect(deprecated, reason = "ring has no post-quantum key exchange; the provider that does is a large C build")]
+    let ring = Arc::new(rustls::crypto::ring::default_provider());
+    ureq::Agent::config_builder()
+        .tls_config(TlsConfig::builder().root_certs(RootCerts::WebPki).unversioned_rustls_crypto_provider(ring).build())
+        .http_status_as_error(false)
+        .timeout_connect(Some(std::time::Duration::from_secs(10)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+        .timeout_per_read(Some(std::time::Duration::from_secs(30)))
+        .user_agent(concat!("release-plan/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .new_agent()
+}
+
+/// `--allow-dirty` when the tree is clean, an error naming the changes when it isn't — `cargo package` counts a
+/// git-ignored file a crate includes as uncommitted, so the tree is judged here, as the shell judged it. Outside a
+/// git work tree, nothing: cargo decides.
+fn dirty_flag(root: &Path) -> anyhow::Result<Option<String>> {
+    match git(root, &["rev-parse", "--is-inside-work-tree"]) {
+        Ok(_) => {}
+        Err(_) => return Ok(None),
+    }
+    let changes = git(root, &["status", "--porcelain", "--untracked-files=all"])?;
+    if changes.trim().is_empty() {
+        Ok(Some("--allow-dirty".into()))
+    } else {
+        bail!("uncommitted changes; commit or remove them first:\n{}", changes.trim_end())
+    }
+}
+
+fn run_cargo(root: &Path, cargo: &str, args: &[&str]) -> anyhow::Result<std::process::Output> {
+    Command::new(cargo).args(args).current_dir(root).output().with_context(|| format!("start {cargo}: is cargo installed and on PATH?"))
+}
+
+/// Runs cargo, showing what it prints, and fails in its name when it does.
+fn cargo_run(root: &Path, cargo: &str, args: &[String], what: &str) -> anyhow::Result<()> {
+    let out = run_cargo(root, cargo, &args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+    eprint!("{}", String::from_utf8_lossy(&out.stderr));
+    ensure!(out.status.success(), "{what} failed with {}", out.status);
+    Ok(())
 }
 
 fn stdin_text() -> anyhow::Result<String> {
