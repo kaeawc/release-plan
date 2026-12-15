@@ -793,6 +793,35 @@ fn publish_lists_pending_packages_and_checks_semver() {
     assert!(err.contains("cargo semver-checks for alpha"), "{err}");
     std::fs::remove_file(fx.join("fail")).expect("rm fail");
 
+    // released lists crates with at least one index version; api checks them, minor while unbumped; unpublished
+    // names never-published pending crates; publish sends all pending in one cargo call after refusing a dirty tree.
+    clear();
+    assert_eq!(
+        run(&["publish", "released", "--index", index.to_str().expect("index path")]),
+        (Some(0), "alpha 0.2.0\ngamma 0.3.0\n".into(), String::new())
+    );
+    clear();
+    assert_eq!(run(&["publish", "api", "--index", index.to_str().expect("index path")]).0, Some(0));
+    let api_calls = calls();
+    assert!(
+        api_calls.contains("semver-checks check-release -p alpha\n")
+            && api_calls.contains("semver-checks check-release -p gamma --release-type minor\n"),
+        "{api_calls}"
+    );
+    clear();
+    let (code, out, err) = run(&["publish", "unpublished", "--index", index.to_str().expect("index path")]);
+    assert_eq!((code, out.as_str()), (Some(0), "zeta\n"), "{err}");
+    assert!(err.contains("gamma 0.3.0 is already on the index; skipping"), "{err}");
+    clear();
+    std::fs::write(root.join("dirty.txt"), "x").expect("write dirty");
+    let (code, _, err) = run(&["publish", "publish", "--index", index.to_str().expect("index path")]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("uncommitted changes") && err.contains("dirty.txt"), "{err}");
+    assert_eq!(calls(), "");
+    std::fs::remove_file(root.join("dirty.txt")).expect("rm dirty");
+    assert_eq!(run(&["publish", "publish", "--index", index.to_str().expect("index path")]).0, Some(0));
+    assert!(calls().contains("publish --locked --allow-dirty -p alpha -p zeta"), "{}", calls());
+
     // With nothing publishable every command is the no-op the workflow runs unconditionally.
     let none = repo("publish-none");
     let cargo = fake_cargo(&none);
@@ -803,6 +832,10 @@ fn publish_lists_pending_packages_and_checks_semver() {
     assert_eq!(run_none(&["publish", "pending"]).1, "");
     assert_eq!(run_none(&["publish", "package"]).1, "no publishable crates; nothing to package\n");
     assert_eq!(run_none(&["publish", "semver"]).1, "no pending crate has an earlier release; nothing to check\n");
+    assert_eq!(run_none(&["publish", "released"]).1, "");
+    assert_eq!(run_none(&["publish", "api"]).1, "no publishable crate has a release; nothing to check\n");
+    assert_eq!(run_none(&["publish", "unpublished"]).1, "");
+    assert_eq!(run_none(&["publish", "publish"]).1, "nothing to publish: every publishable crate is on the index\n");
 }
 
 /// A tiny HTTP server for `publish`'s index reads: answers each of `conns` connections from `routes` by matching
@@ -1503,7 +1536,10 @@ fn the_commands_are_listed() {
         "help",
     ];
     assert_eq!(commands(&["--help"]), top);
-    assert_eq!(commands(&["publish", "--help"]), ["list", "pending", "package", "semver", "help"]);
+    assert_eq!(
+        commands(&["publish", "--help"]),
+        ["list", "pending", "package", "semver", "released", "api", "publish", "unpublished", "help"]
+    );
     assert_eq!(commands(&["changelog", "--help"]), ["check", "cut", "section", "need", "help"]);
     assert_eq!(commands(&["gather", "--help"]), ["lock", "pick", "tag", "help"]);
 }

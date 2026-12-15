@@ -192,6 +192,26 @@ fn nonempty(value: &Value, key: &str, what: &str) -> Result<String, Error> {
     }
 }
 
+/// Whether a crate with these index versions has been released at least once.
+pub fn released(published: &[Version]) -> bool {
+    !published.is_empty()
+}
+
+/// The pending crates that have never been released (`unpublished`): names in order.
+pub fn unpublished(pending: &[Pending]) -> Vec<&str> {
+    pending.iter().filter(|p| !p.has_earlier).map(|p| p.name.as_str()).collect()
+}
+
+/// The `cargo semver-checks` arguments for a released crate: its public API as a minor release while its current
+/// version is still the published one (any break fails), otherwise as the bump it carries.
+pub fn semver_args(name: &str, published: &[Version], version: &Version) -> Vec<String> {
+    let mut args = vec!["semver-checks".to_owned(), "check-release".to_owned(), "-p".to_owned(), name.to_owned()];
+    if published.contains(version) {
+        args.extend(["--release-type".to_owned(), "minor".to_owned()]);
+    }
+    args
+}
+
 fn array<'a>(value: &'a Value, key: &str, what: &str) -> Result<Vec<&'a Value>, Error> {
     value.get(key).and_then(Value::as_array).map(|a| a.iter().collect()).ok_or_else(|| Error(format!("{what}: `{key}` isn't a list")))
 }
@@ -327,5 +347,22 @@ mod tests {
             Some(true),
             "a prerelease of the same version is earlier, not this one"
         );
+    }
+
+    #[test]
+    fn released_unpublished_and_semver_args_follow_the_index() {
+        assert!(!released(&[]));
+        assert!(released(&[v("0.1.0")]));
+        let pending = [
+            Pending { name: "alpha".into(), version: v("0.2.0"), has_earlier: true },
+            Pending { name: "zeta".into(), version: v("0.6.0"), has_earlier: false },
+        ];
+        assert_eq!(unpublished(&pending), ["zeta"]);
+        assert_eq!(unpublished(&[]), Vec::<&str>::new());
+        assert_eq!(
+            semver_args("gamma", &[v("0.3.0")], &v("0.3.0")),
+            ["semver-checks", "check-release", "-p", "gamma", "--release-type", "minor"]
+        );
+        assert_eq!(semver_args("alpha", &[v("0.1.0")], &v("0.2.0")), ["semver-checks", "check-release", "-p", "alpha"]);
     }
 }
