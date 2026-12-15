@@ -197,8 +197,9 @@ enum PublishCmd {
 
 #[derive(Subcommand)]
 enum GatherCmd {
-    /// What `lock` needs about the lock `release-in-progress`: `owner=`, and for another run's lock also
-    /// `owner-status=`, `held=` and `tag-run=`. Nothing here writes to GitHub.
+    /// What `lock` needs about the lock `release-in-progress`: `owner=none` with no lock; otherwise `lock=` and
+    /// `owner=`, plus `parent=` and `held=` for this run's own lock, or `owner-status=`, `held=` and `tag-run=` for
+    /// another run's. Nothing here writes to GitHub.
     Lock {
         /// This run's id.
         #[arg(long)]
@@ -222,6 +223,20 @@ enum GatherCmd {
         /// Why a C over the limits is fine; its presence alone stops the walk's cap, as in the workflow.
         #[arg(long = "override", value_name = "REASON")]
         override_reason: Option<String>,
+        /// Wait up to this many minutes for the tip's own CI run to finish before walking, as the release workflow
+        /// waited (45): a pending run, or no run in its first five checks, is polled every `--poll-seconds`.
+        #[arg(long, default_value_t = 0)]
+        wait_minutes: u64,
+        /// Seconds between the tip's verdict checks while waiting with `--wait-minutes`.
+        #[arg(long, default_value_t = 60)]
+        poll_seconds: u64,
+    },
+    /// A release's tag `v<version>`: `tag-run=none` when there is none, else `commit=<target sha>` and
+    /// `tag-run=<run id|unknown>` (the run its annotation names, or unknown for a lightweight tag or one naming none).
+    Tag {
+        /// The version whose tag is read; the tag is `v<version>`.
+        #[arg(long, value_name = "VERSION")]
+        version: semver::Version,
     },
 }
 
@@ -698,63 +713,28 @@ fn gather_facts(root: &Path, action: GatherCmd) -> anyhow::Result<ExitCode> {
     let slug = repo_slug(root)?;
     let api = format!("repos/{slug}");
     match action {
-        GatherCmd::Lock { run } => {
-            let refs = gh(root, &["api", &format!("{api}/git/matching-refs/heads/release-in-progress")])
-                .context("read the release-in-progress branch")?;
-            let found = gather::find_ref(&refs, "refs/heads/release-in-progress").context("read the release-in-progress branch")?;
-            let Some(found) = found else {
-                println!("owner=none");
-                return Ok(ExitCode::SUCCESS);
-            };
-            let commit = gh(root, &["api", &format!("{api}/git/commits/{}", found.sha)]).context("read the lock commit")?;
-            let (lock_owner, parent) = gather::lock_commit(&commit).context("read the lock commit")?;
-            // `lock_commit` names a run or nobody; a lock that names none is that.
-            let lock::Owner::Run(owner) = lock_owner else {
-                println!("owner=unknown");
-                return Ok(ExitCode::SUCCESS);
-            };
-            if owner == run {
-                println!("owner={owner}");
-                return Ok(ExitCode::SUCCESS);
-            }
-            let status = match gh(root, &["api", &format!("{api}/actions/runs/{owner}")]) {
-                Ok(text) => gather::run_status(&text).context("read the lock owner's run")?,
-                Err(_) => "unknown".to_owned(),
-            };
-            let held_text =
-                gh(root, &["api", &format!("{api}/contents/Cargo.toml?ref={parent}"), "-H", "Accept: application/vnd.github.raw"])
-                    .with_context(|| format!("read Cargo.toml at the lock's parent, {parent}"))?;
-            let held = manifest::version(&held_text).with_context(|| format!("Cargo.toml at the lock's parent, {parent}"))?;
-            let tag_ref = format!("refs/tags/v{held}");
-            let refs = gh(root, &["api", &format!("{api}/git/matching-refs/tags/v{held}")]).context("read the version's tag")?;
-            let tag = match gather::find_ref(&refs, &tag_ref).context("read the version's tag")? {
-                None => lock::Tag::Missing,
-                Some(found) if found.object_type != "tag" => lock::Tag::Unnamed,
-                Some(found) => {
-                    let annotated = gh(root, &["api", &format!("{api}/git/tags/{}", found.sha)]).context("read the version's tag")?;
-                    gather::annotated_tag_run(&annotated).context("read the version's tag")?
-                }
-            };
-            let tag_run = match tag {
-                lock::Tag::Missing => "none".to_owned(),
-                lock::Tag::Unnamed => "unknown".to_owned(),
-                lock::Tag::Run(id) => id.to_string(),
-            };
-            print!("owner={owner}\nowner-status={status}\nheld={held}\ntag-run={tag_run}\n");
-            Ok(ExitCode::SUCCESS)
-        }
-        GatherCmd::Pick { tip, commits, require, max_commits, override_reason } => {
+        GatherCmd::Lock { run } => gather_lock(root, &api, run),
+        GatherCmd::Pick { tip, commits, require, max_commits, override_reason, wait_minutes, poll_seconds } => {
             let log = git(root, &["log", "--first-parent", "--max-count=200", "--format=%H %ct", "--end-of-options", &tip])
                 .with_context(|| format!("read main's history from `{tip}`"))?;
             let history = gather::parse_log(&log)?;
+            let tip_sha = history[0].0.clone();
+            for i in 1..=wait_minutes {
+                let status = ci_verdict(root, &api, &tip_sha)?;
+                let waiting = status == pick::Status::Pending || (status == pick::Status::None && i <= 5);
+                if !waiting {
+                    break;
+                }
+                if poll_seconds > 0 {
+                    #[expect(clippy::disallowed_methods, reason = "wait for the tip's CI run, as the release workflow did")]
+                    std::thread::sleep(std::time::Duration::from_secs(poll_seconds));
+                }
+            }
             let mut need = gather::required(require.as_deref(), &history);
             let mut listed: Vec<(String, pick::Status)> = Vec::new();
             let mut lines: Vec<String> = Vec::new();
             for (sha, time) in &history {
-                let runs =
-                    gh(root, &["api", &format!("{api}/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={sha}&per_page=1")])
-                        .with_context(|| format!("read ci.yml's run at {sha}"))?;
-                let status = gather::verdict(&runs).with_context(|| format!("ci.yml's run at {sha}"))?;
+                let status = ci_verdict(root, &api, sha)?;
                 let word = match status {
                     pick::Status::Success => "success",
                     pick::Status::Failure => "failure",
@@ -783,7 +763,86 @@ fn gather_facts(root: &Path, action: GatherCmd) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        GatherCmd::Tag { version } => gather_tag(root, &api, &version),
     }
+}
+
+/// `gather lock`: the facts `lock` decides from, and what the pick job needs to resume or release a lock.
+fn gather_lock(root: &Path, api: &str, run: u64) -> anyhow::Result<ExitCode> {
+    let refs =
+        gh(root, &["api", &format!("{api}/git/matching-refs/heads/release-in-progress")]).context("read the release-in-progress branch")?;
+    let found = gather::find_ref(&refs, "refs/heads/release-in-progress").context("read the release-in-progress branch")?;
+    let Some(found) = found else {
+        println!("owner=none");
+        return Ok(ExitCode::SUCCESS);
+    };
+    let lock_sha = found.sha.clone();
+    let commit = gh(root, &["api", &format!("{api}/git/commits/{}", found.sha)]).context("read the lock commit")?;
+    let (lock_owner, parent) = gather::lock_commit(&commit).context("read the lock commit")?;
+    // `lock_commit` names a run or nobody; a lock that names none is that.
+    let lock::Owner::Run(owner) = lock_owner else {
+        println!("lock={lock_sha}\nowner=unknown");
+        return Ok(ExitCode::SUCCESS);
+    };
+    let held_text = gh(root, &["api", &format!("{api}/contents/Cargo.toml?ref={parent}"), "-H", "Accept: application/vnd.github.raw"])
+        .with_context(|| format!("read Cargo.toml at the lock's parent, {parent}"))?;
+    let held = manifest::version(&held_text).with_context(|| format!("Cargo.toml at the lock's parent, {parent}"))?;
+    if owner == run {
+        println!("lock={lock_sha}\nowner={owner}\nparent={parent}\nheld={held}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let status = match gh(root, &["api", &format!("{api}/actions/runs/{owner}")]) {
+        Ok(text) => gather::run_status(&text).context("read the lock owner's run")?,
+        Err(_) => "unknown".to_owned(),
+    };
+    let tag_ref = format!("refs/tags/v{held}");
+    let refs = gh(root, &["api", &format!("{api}/git/matching-refs/tags/v{held}")]).context("read the version's tag")?;
+    let tag = match gather::find_ref(&refs, &tag_ref).context("read the version's tag")? {
+        None => lock::Tag::Missing,
+        Some(found) if found.object_type != "tag" => lock::Tag::Unnamed,
+        Some(found) => {
+            let annotated = gh(root, &["api", &format!("{api}/git/tags/{}", found.sha)]).context("read the version's tag")?;
+            gather::annotated_tag_run(&annotated).context("read the version's tag")?
+        }
+    };
+    let tag_run = match tag {
+        lock::Tag::Missing => "none".to_owned(),
+        lock::Tag::Unnamed => "unknown".to_owned(),
+        lock::Tag::Run(id) => id.to_string(),
+    };
+    println!("lock={lock_sha}\nowner={owner}\nowner-status={status}\nheld={held}\ntag-run={tag_run}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `gather tag`: `v<version>`'s target commit and the run its annotation names.
+fn gather_tag(root: &Path, api: &str, version: &Version) -> anyhow::Result<ExitCode> {
+    let tag = format!("v{version}");
+    let want = format!("refs/tags/{tag}");
+    let refs = gh(root, &["api", &format!("{api}/git/matching-refs/tags/{tag}")]).context("read the version's tag")?;
+    let Some(found) = gather::find_ref(&refs, &want).context("read the version's tag")? else {
+        println!("tag-run=none");
+        return Ok(ExitCode::SUCCESS);
+    };
+    if found.object_type != "tag" {
+        println!("commit={}\ntag-run=unknown", found.sha);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let annotated = gh(root, &["api", &format!("{api}/git/tags/{}", found.sha)]).context("read the version's tag")?;
+    let (commit, tag_run) = gather::annotated_tag(&annotated).context("read the version's tag")?;
+    let tag_run = match tag_run {
+        lock::Tag::Run(id) => id.to_string(),
+        lock::Tag::Unnamed => "unknown".to_owned(),
+        lock::Tag::Missing => "none".to_owned(),
+    };
+    println!("commit={commit}\ntag-run={tag_run}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// ci.yml's verdict at `sha`: our own read for the tip wait and the walk, never a guess.
+fn ci_verdict(root: &Path, api: &str, sha: &str) -> anyhow::Result<pick::Status> {
+    let runs = gh(root, &["api", &format!("{api}/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={sha}&per_page=1")])
+        .with_context(|| format!("read ci.yml's run at {sha}"))?;
+    gather::verdict(&runs).with_context(|| format!("ci.yml's run at {sha}"))
 }
 
 /// Which repository `gh` reads: `$GITHUB_REPOSITORY` in the workflow, else the `origin` remote of this checkout.

@@ -109,15 +109,26 @@ pub fn run_status(text: &str) -> Result<String, Error> {
 ///
 /// When the text isn't an annotated tag of that shape, or the run id it names doesn't parse.
 pub fn annotated_tag_run(text: &str) -> Result<Tag, Error> {
+    Ok(annotated_tag(text)?.1)
+}
+
+/// An annotated tag's target commit, and the run its message names: its first line is `release: run <id>`, whole.
+/// Any other message names none (`unknown`).
+///
+/// # Errors
+///
+/// When the text isn't an annotated tag of that shape, or the run id it names doesn't parse.
+pub fn annotated_tag(text: &str) -> Result<(String, Tag), Error> {
     let tag = one(text, "the annotated tag")?;
-    req_sha(req(&tag, "object", "the annotated tag")?, "sha", "the annotated tag's object")?;
+    let commit = req_sha(req(&tag, "object", "the annotated tag")?, "sha", "the annotated tag's object")?.to_owned();
     let message = req_str(&tag, "message", "the annotated tag")?;
     let first = message.lines().next().unwrap_or_default();
-    let Some(rest) = first.strip_prefix("release: run ") else { return Ok(Tag::Unnamed) };
+    let Some(rest) = first.strip_prefix("release: run ") else { return Ok((commit, Tag::Unnamed)) };
     if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
-        return Ok(Tag::Unnamed);
+        return Ok((commit, Tag::Unnamed));
     }
-    rest.parse().map(Tag::Run).map_err(|_| Error(format!("the tag names run `{rest}`, which isn't one the API gives")))
+    let run = rest.parse().map(Tag::Run).map_err(|_| Error(format!("the tag names run `{rest}`, which isn't one the API gives")))?;
+    Ok((commit, run))
 }
 
 /// A commit's own CI push run, its newest: `none` when there is none, `pending` while it hasn't finished, `success`
@@ -363,6 +374,7 @@ mod tests {
     fn only_a_tag_whose_first_line_names_a_run_names_one() {
         let tag = |message: &str| format!(r#"{{"object":{{"sha":"{SHA_A}"}},"message":{message:?}}}"#);
         assert_eq!(annotated_tag_run(&tag("release: run 42\n")).unwrap(), Tag::Run(42));
+        assert_eq!(annotated_tag(&tag("release: run 42\n")).unwrap(), (SHA_A.to_owned(), Tag::Run(42)));
         for message in ["release: run 42 extra", "release: run ", "v1.0.0", ""] {
             assert_eq!(annotated_tag_run(&tag(message)).unwrap(), Tag::Unnamed, "{message:?}");
         }
