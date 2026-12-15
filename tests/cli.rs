@@ -589,6 +589,39 @@ fn bump_never_lowers_a_readme_pin() {
     assert_eq!(std::fs::read_to_string(root.join("README.md")).expect("read"), README.replace("{}", "0.5.0"));
 }
 
+/// A virtual workspace (no root [package]) with internal `=X.Y.Z` pins and several own Cargo.lock entries:
+/// tinkworks/release-plan#74.
+#[test]
+fn bump_moves_a_virtual_workspace_and_its_internal_pins() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("workspace-bump");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    let manifest = "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\", \"apps/cli\"]\n\n[workspace.package]\nversion = \"0.2.0\"\nedition = \"2024\"\n\n[workspace.dependencies]\nws-core = { path = \"crates/ws-core\", version = \"=0.2.0\" }\nserde = { version = \"1\", default-features = false }\n";
+    let lock = "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"ws-core\"\nversion = \"0.2.0\"\n\n[[package]]\nname = \"ws-cli\"\nversion = \"0.2.0\"\n";
+    let readme = "# ws\n\n    cargo binstall ws-cli@0.1.0\n";
+    for (path, text) in [("Cargo.toml", manifest), ("Cargo.lock", lock), ("README.md", readme)] {
+        std::fs::write(root.join(path), text).expect("write");
+    }
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "initial"]);
+    assert_eq!(release_plan(&root, &["check"]).0, Some(0), "pins agree before the bump");
+    assert_eq!(
+        release_plan(&root, &["bump", "--released", "0.2.0"]),
+        (Some(0), "version=0.2.1\nchanged=Cargo.toml Cargo.lock README.md\n".into())
+    );
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).expect("read");
+    assert_eq!(read("Cargo.toml"), manifest.replace("0.2.0", "0.2.1"));
+    assert_eq!(read("Cargo.lock"), lock.replace("version = \"0.2.0\"", "version = \"0.2.1\""));
+    assert_eq!(read("README.md"), readme.replace("ws-cli@0.1.0", "ws-cli@0.2.0"), "README pins rise to the release");
+    git(&root, &["commit", "-qam", "bump"]);
+    assert_eq!(
+        release_plan(&root, &["scope", "--base", "HEAD^", "--head", "HEAD"]),
+        (Some(0), "only=true\nwhy=only versions move\n".into())
+    );
+    assert_eq!(release_plan(&root, &["check"]).0, Some(0), "pins agree after the bump");
+}
+
 /// ci-setup's `index.js` reads binary.json to choose which binary to download: tinkworks/release-plan#48.
 #[test]
 fn scope_takes_binary_json_only_as_the_copy_given() {

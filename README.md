@@ -218,6 +218,11 @@ skipped.
 edited only on its own `version = "…"` line; what can't be written so, or would be more than a bump by `scope`'s rules,
 is an error, and then nothing is written.
 
+A virtual workspace (root `Cargo.toml` has `[workspace]` and no `[package]`) moves as one release unit: its
+`workspace.package.version`, every internal path dependency's `version` in `[workspace.dependencies]` (keeping an exact
+`=` pin exact and a plain version plain), every no-source `[[package]]` entry in `Cargo.lock` together, and the README
+pins of any of its own crate names.
+
 With `--open-pr` it also makes the commit and pull request, through the git data API with `gh`:
 
 ```bash
@@ -241,11 +246,13 @@ release-plan scope --base HEAD^1 --head HEAD --binary-json v0.4.0:binary.json
 The bump pull request is judged by its own diff, so a red `main` can't hold the lock. It is only a bump when every
 change is one of these, paths from the top of the repository:
 
-- `Cargo.toml`: `package.version` or `workspace.package.version` goes up to an X.Y.Z version. Read as TOML, every other
-  key is equal, and the only lines that differ are those versions' own.
-- `Cargo.lock`: the package's own entry (its name, no `source`) goes up to an X.Y.Z version on its own line; every
-  other entry and key is equal.
-- `README.md`: lines that differ only in the package's `name@X.Y.Z` pins, each going up.
+- `Cargo.toml`: `package.version` or `workspace.package.version` goes up to an X.Y.Z version, and every internal path
+  dependency's `version` in `[workspace.dependencies]` goes up with it to that version, keeping its exact `=` style.
+  Read as TOML, every other key is equal, and the only lines that differ are those versions' own.
+- `Cargo.lock`: the package's own entry (its name, no `source`) goes up to an X.Y.Z version on its own line; in a
+  virtual workspace, every no-source entry (all its own crates) goes up together; every other entry and key is equal.
+- `README.md`: lines that differ only in the package's `name@X.Y.Z` pins (in a virtual workspace, any of its own
+  crates' pins), each going up.
 - `binary.json`: added or changed to exactly the copy `--binary-json <rev>:<path>` names, byte for byte. A tool may
   read it to choose which binary to download and run, so without the option any change to it is `only=false`. The copy
   is read even when the diff doesn't touch `binary.json`, and one that can't be read, or isn't UTF-8, is an error.

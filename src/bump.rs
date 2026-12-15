@@ -1,8 +1,11 @@
 //! The bump pull request after a release: the version `main` moves to, and that version written into `Cargo.toml`,
-//! `Cargo.lock` and the README's pins. No git, no files.
+//! `Cargo.lock` and the README's pins. A virtual workspace moves its `workspace.package.version`, its internal path
+//! dependency pins and every own `Cargo.lock` entry together. No git, no files.
 //!
 //! Versions are read from the parsed TOML. The text is edited only on the version's own line, and every edit is then
 //! checked as [`crate::scope`] checks a bump pull request: what it can't write as a bump is an error.
+
+use std::collections::BTreeMap;
 
 use semver::Version;
 use toml::Value;
@@ -46,30 +49,84 @@ fn header(line: &str) -> Option<String> {
     Some(name.split('.').map(str::trim).collect::<Vec<_>>().join("."))
 }
 
-/// `Cargo.toml` with its version, `workspace.package.version` or `package.version`, set to `version`.
+/// The key before `=` on an inline-table line under `[workspace.dependencies]`, unquoted; `None` for any other line.
+fn line_key(line: &str) -> Option<String> {
+    if line.trim_start().starts_with('#') {
+        return None;
+    }
+    let (key, _) = line.split_once('=')?;
+    let key = key.trim();
+    if key.is_empty() || key.contains(['[', ']', '{', '}']) || key.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(key.trim_matches(['"', '\'']).to_owned())
+}
+
+/// `line` with the quoted value of its `version` key replaced by `new`, when that value is `old`.
+fn replace_version_literal(line: &str, old: &str, new: &str) -> Option<String> {
+    let range = scope::version_literal_range(line)?;
+    let quote = line.as_bytes()[range.start] as char;
+    if &line[range.start + 1..range.end - 1] != old {
+        return None;
+    }
+    Some(format!("{}{quote}{new}{quote}{}", &line[..range.start], &line[range.end..]))
+}
+
+/// The new requirement for an internal path dependency pinned at `pin`, keeping an exact `=` pin exact (and a plain
+/// version plain).
+fn bumped_requirement(pin: &str, version: &Version) -> Option<String> {
+    if pin.starts_with('=') {
+        Some(format!("={version}"))
+    } else if pin.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        Some(version.to_string())
+    } else {
+        None
+    }
+}
+
+/// `Cargo.toml` with its version, `workspace.package.version` or `package.version`, set to `version`, and every
+/// internal path dependency's pin in `[workspace.dependencies]` raised to it, keeping an exact `=` pin exact.
 ///
 /// # Errors
 ///
 /// When the manifest can't be read, its version isn't written as `version = "X.Y.Z"` on a line of its own in
-/// `[workspace.package]` or `[package]`, or the result would be more than a bump.
+/// `[workspace.package]` or `[package]`, an internal pin's style can't be kept, or the result would be more than a
+/// bump.
 pub fn manifest(text: &str, version: &Version) -> Result<String, Error> {
     let current = manifest::version(text)?;
     if current == *version {
         return Ok(text.to_owned());
     }
     let (current, new) = (current.to_string(), version.to_string());
+    let mut pin_map = BTreeMap::new();
+    for (name, pin) in manifest::pins(text)? {
+        let Some(new_pin) = bumped_requirement(&pin, version) else {
+            return Err(Error(format!("can't move Cargo.toml's pin {name} = {pin} to {version}, keeping its style")));
+        };
+        pin_map.insert(name, (pin, new_pin));
+    }
     let mut table = None;
     let mut out = String::with_capacity(text.len() + 8);
     for line in text.split_inclusive('\n') {
+        let mut edited = None;
         if let Some(name) = header(line) {
             table = Some(name);
-        } else if matches!(table.as_deref(), Some("package" | "workspace.package"))
-            && let Some(edited) = set_value(line, "version", Some(&current), &new)
-        {
-            out.push_str(&edited);
-            continue;
+        } else if let Some(current_table) = table.as_deref() {
+            if matches!(current_table, "package" | "workspace.package") {
+                edited = set_value(line, "version", Some(&current), &new);
+            } else if current_table == "workspace.dependencies" {
+                if let Some(key) = line_key(line)
+                    && let Some((old_pin, new_pin)) = pin_map.get(&key)
+                {
+                    edited = replace_version_literal(line, old_pin, new_pin);
+                }
+            } else if let Some(dep) = current_table.strip_prefix("workspace.dependencies.")
+                && let Some((old_pin, new_pin)) = pin_map.get(dep)
+            {
+                edited = set_value(line, "version", Some(old_pin), new_pin);
+            }
         }
-        out.push_str(line);
+        out.push_str(edited.as_deref().unwrap_or(line));
     }
     if manifest::version(&out).ok().as_ref() != Some(version) || !scope::manifest_ok(text, &out) {
         return Err(Error(format!("can't move Cargo.toml's version from {current} to {new} on its own line")));
@@ -118,6 +175,96 @@ pub fn lockfile(text: &str, name: &str, version: &Version) -> Result<String, Err
     flush(&mut entry, &mut out);
     if own_version(&out)?.as_deref() != Some(new.as_str()) || !scope::lock_ok(text, &out, name) {
         return Err(Error(format!("can't move {name}'s version in Cargo.lock to {new} on its own line")));
+    }
+    Ok(out)
+}
+
+/// The names of the workspace's own crates in `Cargo.lock`: every `[[package]]` entry with no `source`.
+///
+/// # Errors
+///
+/// When the lock file can't be read or has no `[[package]]` entries.
+pub fn own_names(text: &str) -> Result<Vec<String>, Error> {
+    let lock = manifest::parse_at_most(text, scope::MAX_LOCK_BYTES)?;
+    let packages = lock.get("package").and_then(Value::as_array).ok_or_else(|| Error("Cargo.lock has no packages".into()))?;
+    let mut names: Vec<String> = Vec::new();
+    for package in packages.iter().filter_map(Value::as_table) {
+        if !package.contains_key("source")
+            && let Some(name) = package.get("name").and_then(Value::as_str)
+            && !names.iter().any(|n| n == name)
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// `Cargo.lock` with every no-source `[[package]]` entry's version (a virtual workspace's own crates) set to
+/// `version`.
+///
+/// # Errors
+///
+/// When the lock file can't be read, has no own entry, an own entry's version isn't on its own line, or the result
+/// would be more than a bump.
+pub fn workspace_lockfile(text: &str, version: &Version) -> Result<String, Error> {
+    let own_versions = |text: &str| -> Result<BTreeMap<String, String>, Error> {
+        let lock = manifest::parse_at_most(text, scope::MAX_LOCK_BYTES)?;
+        let packages = lock.get("package").and_then(Value::as_array).ok_or_else(|| Error("Cargo.lock has no packages".into()))?;
+        let mut own = BTreeMap::new();
+        for package in packages.iter().filter_map(Value::as_table) {
+            if package.contains_key("source") {
+                continue;
+            }
+            let name =
+                package.get("name").and_then(Value::as_str).ok_or_else(|| Error("Cargo.lock has an own entry without a name".into()))?;
+            let entry_version = package
+                .get("version")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error(format!("Cargo.lock's own entry {name} has no version")))?;
+            if own.insert(name.to_owned(), entry_version.to_owned()).is_some() {
+                return Err(Error(format!("Cargo.lock has more than one own entry of {name}")));
+            }
+        }
+        if own.is_empty() {
+            return Err(Error("Cargo.lock has no entries of the workspace's own".into()));
+        }
+        Ok(own)
+    };
+    let new = version.to_string();
+    if own_versions(text)?.values().all(|v| v == &new) {
+        return Ok(text.to_owned());
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut entry: Vec<&str> = Vec::new();
+    let flush = |entry: &mut Vec<&str>, out: &mut String| {
+        let own = entry.iter().any(|l| set_value(l, "name", None, "name").is_some())
+            && !entry.iter().any(|l| l.trim_start().starts_with("source"));
+        let mut done = false;
+        for line in entry.drain(..) {
+            match set_value(line, "version", None, &new).filter(|_| own && !done) {
+                Some(edited) => {
+                    out.push_str(&edited);
+                    done = true;
+                }
+                None => out.push_str(line),
+            }
+        }
+    };
+    for line in text.split_inclusive('\n') {
+        if header(line).is_some() {
+            flush(&mut entry, &mut out);
+        }
+        entry.push(line);
+    }
+    flush(&mut entry, &mut out);
+    let before = own_versions(text)?;
+    let after = own_versions(&out)?;
+    if after.len() != before.len()
+        || !after.iter().all(|(name, v)| v == &new && before.contains_key(name))
+        || !scope::workspace_lock_ok(text, &out)
+    {
+        return Err(Error(format!("can't move the workspace's versions in Cargo.lock to {new} on their own lines")));
     }
     Ok(out)
 }
@@ -207,6 +354,56 @@ mod tests {
         assert!(lockfile(&old, "other", &v("0.4.1")).is_err());
         let twice = format!("{old}\n[[package]]\nname = \"my-tool\"\nversion = \"0.1.0\"\n");
         assert!(lockfile(&twice, "my-tool", &v("0.4.1")).is_err());
+    }
+
+    const WORKSPACE_MANIFEST: &str = "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"{}\"\nedition = \"2024\"\n\n[workspace.dependencies]\nalpha = { path = \"crates/alpha\", version = \"={}\" }\nbeta = { path = \"crates/beta\", version = \"={}\" }\nserde = { version = \"1\" }\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n";
+    const WORKSPACE_LOCK: &str = "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"alpha\"\nversion = \"{}\"\n\n[[package]]\nname = \"beta\"\nversion = \"{}\"\n";
+
+    fn workspace_fill(template: &str, version: &str) -> String {
+        template.replace("{}", version)
+    }
+
+    #[test]
+    fn a_virtual_workspace_moves_its_version_and_internal_pins_together() {
+        let old = workspace_fill(WORKSPACE_MANIFEST, "0.2.0");
+        let new = workspace_fill(WORKSPACE_MANIFEST, "0.2.1");
+        assert_eq!(manifest(&old, &v("0.2.1")).unwrap(), new);
+        assert!(scope::manifest_ok(&old, &new));
+        // A plain pin stays plain; a table of its own is moved on its version line.
+        let plain = old.replace("version = \"=0.2.0\"", "version = \"0.2.0\"");
+        let plain_new = plain.replace("0.2.0", "0.2.1");
+        assert_eq!(manifest(&plain, &v("0.2.1")).unwrap(), plain_new);
+        let table = "[workspace]\n[workspace.package]\nversion = \"0.2.0\"\n[workspace.dependencies.alpha]\npath = \"crates/alpha\"\nversion = \"=0.2.0\"\n";
+        let moved = manifest(table, &v("0.2.1")).unwrap();
+        assert!(moved.contains("version = \"=0.2.1\""), "{moved}");
+        assert!(scope::manifest_ok(table, &moved));
+        // An unrelated dependency's version is not moved, even with the same string.
+        let other = "[workspace]\n[workspace.package]\nversion = \"0.2.0\"\n[workspace.dependencies]\nalpha = { path = \"a\", version = \"=0.2.0\" }\nserde = { version = \"0.2.0\" }\n";
+        let moved = manifest(other, &v("0.2.1")).unwrap();
+        assert!(moved.contains("alpha = { path = \"a\", version = \"=0.2.1\" }"), "{moved}");
+        assert!(moved.contains("serde = { version = \"0.2.0\" }"), "{moved}");
+        assert!(scope::manifest_ok(other, &moved));
+        // An unsupported pin style is refused rather than rewritten.
+        let weird = other.replace("\"=0.2.0\"", "\"^0.2.0\"");
+        assert!(manifest(&weird, &v("0.2.1")).is_err());
+    }
+
+    #[test]
+    fn a_workspace_lockfile_moves_every_own_entry() {
+        let old = WORKSPACE_LOCK.replace("{}", "0.2.0");
+        let new = WORKSPACE_LOCK.replace("{}", "0.2.1");
+        assert_eq!(workspace_lockfile(&old, &v("0.2.1")).unwrap(), new);
+        assert_eq!(own_names(&old).unwrap(), ["alpha", "beta"]);
+        assert_eq!(workspace_lockfile(&new, &v("0.2.1")).unwrap(), new, "already there");
+        assert!(scope::workspace_lock_ok(&old, &new));
+        assert!(
+            !scope::workspace_lock_ok(&old, &new.replace("alpha\"\nversion = \"0.2.1", "alpha\"\nversion = \"0.2.0")),
+            "one own entry left behind"
+        );
+        assert!(workspace_lockfile("version = 4\n", &v("0.2.1")).is_err(), "no own entry");
+        let registry = "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+        assert!(workspace_lockfile(registry, &v("0.2.1")).is_err());
+        assert_eq!(own_names(registry).unwrap(), Vec::<String>::new());
     }
 
     #[test]

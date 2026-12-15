@@ -3,17 +3,21 @@
 //!
 //! It is only a bump when every change is one of these:
 //!
-//! - `Cargo.toml`: `package.version` or `workspace.package.version` goes up to an X.Y.Z version. The file is read as
-//!   TOML, every other key has to be equal, and the only lines that differ are those versions' own.
+//! - `Cargo.toml`: `package.version` or `workspace.package.version` goes up to an X.Y.Z version, and internal path
+//!   dependency pins in `[workspace.dependencies]` go up with it to that version, keeping their exact `=` style. The
+//!   file is read as TOML, every other key has to be equal, and the only lines that differ are those versions' own.
 //! - `Cargo.lock`: the version of the package's own entry (its name, no `source`) goes up to an X.Y.Z version, on its
-//!   own line; every other entry and key is equal.
-//! - `README.md`: lines that differ only in the package's `name@X.Y.Z` pins, each going up.
+//!   own line; in a virtual workspace all its no-source entries go up together; every other entry and key is equal.
+//! - `README.md`: lines that differ only in the package's `name@X.Y.Z` pins (a virtual workspace's own crates' pins),
+//!   each going up.
 //! - `binary.json`: added or changed to exactly the copy the caller gives, such as the release tag's. Without one, any
 //!   change to it is not a bump: a tool can read it to choose what it downloads and runs.
 //! - `CHANGELOG.md` and `changelog.d/*.md`: anything.
 //!
 //! No file may change its mode, and none that is added or changed may be a symbolic link. Anything else, nothing at
 //! all included, is not a bump.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use semver::Version;
 use toml::{Table, Value};
@@ -43,18 +47,63 @@ pub struct Change {
     pub new: String,
 }
 
+/// A virtual workspace, recognized from its `Cargo.toml` change: the names its own crates may be pinned by.
+struct Workspace {
+    names: Vec<String>,
+}
+
 /// `None` if `changes` only move versions, else the first reason they don't. `name` is the package's: without it, a
-/// change to `Cargo.lock` or `README.md` is not a bump. `binary_json` is the text `binary.json` may be added or changed
-/// to, such as the release tag's copy: without it, a change to `binary.json` is not a bump.
+/// change to `Cargo.lock` or `README.md` is a bump only in a virtual workspace (recognized from the `Cargo.toml`
+/// change), whose own crates move together. `binary_json` is the text `binary.json` may be added or changed to, such
+/// as the release tag's copy: without it, a change to `binary.json` is not a bump.
 pub fn why_not(changes: &[Change], name: Option<&str>, binary_json: Option<&str>) -> Option<String> {
     if changes.is_empty() {
         return Some("it changes nothing".into());
     }
-    changes.iter().find_map(|c| why_not_one(c, name, binary_json))
+    let workspace = if name.is_none() { workspace_context(changes) } else { None };
+    changes.iter().find_map(|c| why_not_one(c, name, workspace.as_ref(), binary_json))
+}
+
+/// A virtual workspace bump has a `Cargo.toml` change with `[workspace]` and no root `[package].name`; its own
+/// crates are the names pinned in `[workspace.dependencies]` and the no-source `Cargo.lock` entries.
+fn workspace_context(changes: &[Change]) -> Option<Workspace> {
+    let cargo = changes.iter().find(|c| c.path == "Cargo.toml" && c.status == 'M')?;
+    let old = manifest::parse_at_most(&cargo.old, usize::MAX).ok()?;
+    let new = manifest::parse_at_most(&cargo.new, usize::MAX).ok()?;
+    let rootless = |t: &Table| t.get("package").and_then(|p| p.get("name")).and_then(Value::as_str).is_none();
+    if (old.get("workspace").is_none() && new.get("workspace").is_none()) || !rootless(&old) || !rootless(&new) {
+        return None;
+    }
+    let mut names = BTreeSet::new();
+    for t in [&old, &new] {
+        if let Some(deps) = t.get("workspace").and_then(|w| w.get("dependencies")).and_then(Value::as_table) {
+            for (name, dep) in deps {
+                if dep.get("path").is_some() {
+                    names.insert(name.clone());
+                }
+            }
+        }
+    }
+    if let Some(lock) = changes.iter().find(|c| c.path == "Cargo.lock" && c.status == 'M') {
+        for text in [&lock.old, &lock.new] {
+            if let Ok(mut lock) = manifest::parse_at_most(text, MAX_LOCK_BYTES)
+                && let Some(packages) = lock.get_mut("package").and_then(Value::as_array_mut)
+            {
+                for package in packages.iter_mut().filter_map(Value::as_table_mut) {
+                    if !package.contains_key("source")
+                        && let Some(name) = package.get("name").and_then(Value::as_str)
+                    {
+                        names.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    Some(Workspace { names: names.into_iter().collect() })
 }
 
 #[expect(clippy::case_sensitive_file_extension_comparisons, reason = "git's paths are exact: `X.MD` is another file")]
-fn why_not_one(c: &Change, name: Option<&str>, binary_json: Option<&str>) -> Option<String> {
+fn why_not_one(c: &Change, name: Option<&str>, workspace: Option<&Workspace>, binary_json: Option<&str>) -> Option<String> {
     let path = c.path.as_str();
     let (status, old_mode, new_mode) = (c.status, c.old_mode.as_str(), c.new_mode.as_str());
     if status == 'M' && old_mode != new_mode {
@@ -84,7 +133,9 @@ fn why_not_one(c: &Change, name: Option<&str>, binary_json: Option<&str>) -> Opt
     let ok = match (path, name) {
         ("Cargo.toml", _) => manifest_ok(&c.old, &c.new),
         ("Cargo.lock", Some(name)) => lock_ok(&c.old, &c.new, name),
+        ("Cargo.lock", None) => workspace.is_some_and(|_| workspace_lock_ok(&c.old, &c.new)),
         ("README.md", Some(name)) => readme_ok(&c.old, &c.new, name),
+        ("README.md", None) => workspace.is_some_and(|w| workspace_readme_ok(&c.old, &c.new, &w.names)),
         _ => false,
     };
     if ok { None } else { Some(format!("{path}: a change that isn't a version")) }
@@ -114,22 +165,152 @@ fn pop_version(table: &mut Table, keys: &[&str]) -> Option<Value> {
     at.remove("version")
 }
 
-/// Whether the lines that differ are, on both sides, a `version = ...` line. Only lines are compared, so a file that
-/// gained or lost one is no.
-fn only_version_lines(old: &str, new: &str) -> bool {
-    let is_version = |line: &str| line.trim_start().strip_prefix("version").is_some_and(|rest| rest.trim_start().starts_with('='));
-    let (a, b): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
-    a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x == y || (is_version(x) && is_version(y)))
+/// The quoted version literal on `line`: the value of a `version = ...` line, or of `version = "..."` inside an
+/// inline table such as `{ path = ..., version = "=1.2.3" }`. Used to mask the version when comparing two lines.
+pub(crate) fn version_literal_range(line: &str) -> Option<std::ops::Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' && q == b'"' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-') {
+                i += 1;
+            }
+            if &line[start..i] == "version" {
+                let mut j = i;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    j += 1;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let q = bytes[j];
+                        let literal_start = j;
+                        j += 1;
+                        while j < bytes.len() {
+                            if bytes[j] == b'\\' && q == b'"' {
+                                j += 2;
+                                continue;
+                            }
+                            if bytes[j] == q {
+                                return Some(literal_start..j + 1);
+                            }
+                            j += 1;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
 }
 
-/// Whether a manifest changed only its own version, up to an X.Y.Z version.
+fn mask_version_literal(line: &str) -> Option<String> {
+    let range = version_literal_range(line)?;
+    Some(format!("{}\0{}", &line[..range.start], &line[range.end..]))
+}
+
+/// Whether the lines that differ are, on both sides, lines whose only difference is a quoted version literal (a
+/// version line or an internal dependency's `version = "..."`). Only lines are compared, so a file that gained or lost
+/// one is no.
+fn only_version_lines(old: &str, new: &str) -> bool {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
+    a.len() == b.len()
+        && a.iter()
+            .zip(&b)
+            .all(|(x, y)| x == y || matches!((mask_version_literal(x), mask_version_literal(y)), (Some(mx), Some(my)) if mx == my))
+}
+
+/// The workspace or root package version written in a parsed manifest, as text.
+fn table_version(table: &Table) -> Option<String> {
+    let workspace = table.get("workspace").and_then(|w| w.get("package")).and_then(|p| p.get("version"));
+    let package = table.get("package").and_then(|p| p.get("version"));
+    [workspace, package].into_iter().flatten().find_map(Value::as_str).map(str::to_owned)
+}
+
+/// Whether a version requirement string for an internal path dependency went up to an X.Y.Z version together with
+/// the workspace's version, keeping its `=` exact-pin style (or lack of it). `None`/`None` (an unpinned path
+/// dependency) stays.
+fn requirement_went_up(old: Option<&Value>, new: Option<&Value>, old_workspace: Option<&str>, new_workspace: Option<&str>) -> bool {
+    let (Some(old), Some(new)) = (old, new) else { return old.is_none() && new.is_none() };
+    let (Some(old), Some(new)) = (old.as_str(), new.as_str()) else { return false };
+    let (old_exact, old_version) = old.strip_prefix('=').map_or((false, old), |v| (true, v));
+    let (new_exact, new_version) = new.strip_prefix('=').map_or((false, new), |v| (true, v));
+    if old_exact != new_exact {
+        return false;
+    }
+    let consistent = old_workspace.is_none_or(|v| v == old_version) && new_workspace.is_none_or(|v| v == new_version);
+    if old == new {
+        // Unchanged: only consistent when the workspace version stayed as it was.
+        return consistent && old_workspace == new_workspace;
+    }
+    consistent
+        && old_workspace.is_some()
+        && new_workspace.is_some()
+        && is_release(new_version)
+        && Version::parse(old_version).ok().zip(Version::parse(new_version).ok()).is_some_and(|(old, new)| old < new)
+}
+
+/// The `version` values of the internal path dependencies in `[workspace.dependencies]`, removed from the table.
+fn pop_path_pins(table: &mut Table) -> BTreeMap<String, Option<Value>> {
+    let mut pins = BTreeMap::new();
+    if let Some(deps) = table.get_mut("workspace").and_then(|w| w.get_mut("dependencies")).and_then(Value::as_table_mut) {
+        for (name, dep) in deps.iter_mut() {
+            if let Some(dep) = dep.as_table_mut()
+                && dep.contains_key("path")
+            {
+                pins.insert(name.clone(), dep.remove("version"));
+            }
+        }
+    }
+    pins
+}
+
+/// Whether a manifest changed only its own version (and internal path dependency pins, when any), up to an X.Y.Z
+/// version.
 pub(crate) fn manifest_ok(old: &str, new: &str) -> bool {
     let (Ok(mut a), Ok(mut b)) = (manifest::parse_at_most(old, usize::MAX), manifest::parse_at_most(new, usize::MAX)) else {
         return false;
     };
+    let (old_workspace, new_workspace) = (table_version(&a), table_version(&b));
     let keys: [&[&str]; 2] = [&["package"], &["workspace", "package"]];
     let moved = keys.iter().all(|k| went_up(pop_version(&mut a, k).as_ref(), pop_version(&mut b, k).as_ref()));
-    moved && a == b && only_version_lines(old, new)
+    let old_pins = pop_path_pins(&mut a);
+    let new_pins = pop_path_pins(&mut b);
+    let pins_ok = old_pins.len() == new_pins.len()
+        && old_pins.iter().all(|(name, old)| {
+            new_pins
+                .get(name)
+                .is_some_and(|new| requirement_went_up(old.as_ref(), new.as_ref(), old_workspace.as_deref(), new_workspace.as_deref()))
+        });
+    moved && pins_ok && a == b && only_version_lines(old, new)
 }
 
 /// Whether a `Cargo.lock` changed only the version of `name`'s own entry, up to an X.Y.Z version.
@@ -139,6 +320,46 @@ pub(crate) fn lock_ok(old: &str, new: &str, name: &str) -> bool {
     };
     let (Some(x), Some(y)) = (own_entry(&mut a, name), own_entry(&mut b, name)) else { return false };
     went_up(x.as_ref(), y.as_ref()) && a == b && only_version_lines(old, new)
+}
+
+/// Removes the versions of every no-source `[[package]]` entry (the workspace's own crates) and returns them by name;
+/// `None` when there is none, a name repeats, or one has no name.
+fn pop_own_versions(lock: &mut Table) -> Option<BTreeMap<String, Option<Value>>> {
+    let packages = lock.get_mut("package")?.as_array_mut()?;
+    let mut own = BTreeMap::new();
+    for package in packages.iter_mut().filter_map(Value::as_table_mut) {
+        if package.contains_key("source") {
+            continue;
+        }
+        let name = package.get("name").and_then(Value::as_str)?.to_owned();
+        if own.insert(name, package.remove("version")).is_some() {
+            return None;
+        }
+    }
+    (!own.is_empty()).then_some(own)
+}
+
+/// Whether a `Cargo.lock` changed only the versions of a virtual workspace's own entries, up to X.Y.Z versions.
+pub(crate) fn workspace_lock_ok(old: &str, new: &str) -> bool {
+    let (Ok(mut a), Ok(mut b)) = (manifest::parse_at_most(old, MAX_LOCK_BYTES), manifest::parse_at_most(new, MAX_LOCK_BYTES)) else {
+        return false;
+    };
+    let (Some(old_own), Some(new_own)) = (pop_own_versions(&mut a), pop_own_versions(&mut b)) else { return false };
+    if old_own.len() != new_own.len() {
+        return false;
+    }
+    let mut changed = 0;
+    for (name, old) in &old_own {
+        let Some(new) = new_own.get(name) else { return false };
+        if old.as_ref() == new.as_ref() {
+            continue;
+        }
+        if !went_up(old.as_ref(), new.as_ref()) {
+            return false;
+        }
+        changed += 1;
+    }
+    (changed == 0 || changed == old_own.len()) && a == b && only_version_lines(old, new)
 }
 
 /// Removes the version of `name`'s own entry and returns it; `None` unless there is exactly one such entry.
@@ -191,9 +412,16 @@ pub(crate) fn pins(text: &str, name: &str) -> Vec<std::ops::Range<usize>> {
     found
 }
 
-/// Whether two README lines differ only in `name`'s pins, each going up to an X.Y.Z version.
-fn pins_moved_up(old: &str, new: &str, name: &str) -> bool {
-    let (a, b) = (pins(old, name), pins(new, name));
+/// Where any of `names`' `name@X.Y.Z` pins are, sorted by position.
+fn pins_for(text: &str, names: &[String]) -> Vec<std::ops::Range<usize>> {
+    let mut found: Vec<_> = names.iter().flat_map(|name| pins(text, name)).collect();
+    found.sort_by_key(|r| r.start);
+    found
+}
+
+/// Whether two README lines differ only in pins of `names`, each going up to an X.Y.Z version.
+fn pins_moved_up_names(old: &str, new: &str, names: &[String]) -> bool {
+    let (a, b) = (pins_for(old, names), pins_for(new, names));
     if a.len() != b.len() {
         return false;
     }
@@ -215,9 +443,20 @@ fn pins_moved_up(old: &str, new: &str, name: &str) -> bool {
     up && masked(old, &a) == masked(new, &b)
 }
 
+/// Whether two README lines differ only in `name`'s pins, each going up to an X.Y.Z version.
+fn pins_moved_up(old: &str, new: &str, name: &str) -> bool {
+    pins_moved_up_names(old, new, &[name.to_owned()])
+}
+
 pub(crate) fn readme_ok(old: &str, new: &str, name: &str) -> bool {
     let (a, b): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
     a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x == y || pins_moved_up(x, y, name))
+}
+
+/// Whether a virtual workspace's README changed only pins of its own crates, each going up.
+pub(crate) fn workspace_readme_ok(old: &str, new: &str, names: &[String]) -> bool {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
+    a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x == y || pins_moved_up_names(x, y, names))
 }
 
 #[cfg(test)]
@@ -396,6 +635,72 @@ mod tests {
         refused(&[changed('A', "changelog.d/sub/x.md", "", "x", ("000000", "100644"))], "changelog.d/sub/x.md");
         // Deleting a link that was there is fine in the free files.
         assert_eq!(why_not(&[changed('D', "CHANGELOG.md", "x", "", (SYMLINK, "000000"))], Some("my-tool"), None), None);
+    }
+
+    #[test]
+    fn a_virtual_workspace_bump_moves_its_version_pins_and_own_locks_together() {
+        let manifest = |version: &str, pin: &str| {
+            format!(
+                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\", \"apps/cli\"]\n\n[workspace.package]\nversion = \"{version}\"\n\n[workspace.dependencies]\npgtool = {{ path = \"crates/pgtool\", version = \"={pin}\" }}\nserde = {{ version = \"1\" }}\n"
+            )
+        };
+        let lock = |version: &str, cli: &str| {
+            format!(
+                "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"pgtool\"\nversion = \"{version}\"\n\n[[package]]\nname = \"pgtool-cli\"\nversion = \"{cli}\"\n"
+            )
+        };
+        let bump = vec![
+            change("Cargo.toml", &manifest("0.2.0", "0.2.0"), &manifest("0.2.1", "0.2.1")),
+            change("Cargo.lock", &lock("0.2.0", "0.2.0"), &lock("0.2.1", "0.2.1")),
+            change("README.md", "cargo binstall pgtool-cli@0.2.0\n", "cargo binstall pgtool-cli@0.2.1\n"),
+        ];
+        assert_eq!(why_not(&bump, None, None), None, "a virtual workspace has no root [package] name");
+
+        let with = |i: usize, c: Change| {
+            let mut b = bump.clone();
+            b[i] = c;
+            b
+        };
+        assert!(
+            why_not(&with(0, change("Cargo.toml", &manifest("0.2.0", "0.2.0"), &manifest("0.2.1", "0.2.0"))), None, None).is_some(),
+            "pin left behind"
+        );
+        assert!(
+            why_not(&with(0, change("Cargo.toml", &manifest("0.2.0", "0.2.0"), &manifest("0.2.1", "0.2.5"))), None, None).is_some(),
+            "pin not the workspace version"
+        );
+        assert!(
+            why_not(&with(1, change("Cargo.lock", &lock("0.2.0", "0.2.0"), &lock("0.2.1", "0.2.0"))), None, None).is_some(),
+            "one own lock entry left behind"
+        );
+        assert!(
+            why_not(&with(2, change("README.md", "cargo binstall pgtool-cli@0.2.0\n", "cargo binstall other@0.2.1\n")), None, None)
+                .is_some(),
+            "not an own crate"
+        );
+        assert!(
+            why_not(&with(2, change("README.md", "cargo binstall pgtool-cli@0.2.0\n", "cargo binstall pgtool-cli@0.1.9\n")), None, None)
+                .is_some(),
+            "a pin goes down"
+        );
+        let mut no_manifest = bump.clone();
+        no_manifest.remove(0);
+        assert!(why_not(&no_manifest, None, None).is_some(), "without the manifest change a virtual workspace isn't recognized");
+        // Both sides in [package] form (single package with pins) still work through the named path.
+        let single = "[package]\nname = \"pgtool\"\nversion = \"0.2.0\"\n[workspace.dependencies]\npgtool = { path = \".\", version = \"=0.2.0\" }\n";
+        let single_new = single.replace("0.2.0", "0.2.1");
+        assert_eq!(why_not(&[change("Cargo.toml", single, &single_new)], Some("pgtool"), None), None);
+    }
+
+    #[test]
+    fn a_manifest_line_beyond_version_literals_is_not_a_bump() {
+        let old = "[workspace]\n[workspace.package]\nversion = \"0.2.0\"\n[workspace.dependencies]\nalpha = { path = \"a\", version = \"=0.2.0\", features = [\"x\"] }\n";
+        let new = old.replace("version = \"0.2.0\"", "version = \"0.2.1\"").replace("=0.2.0", "=0.2.1");
+        assert_eq!(why_not(&[change("Cargo.toml", old, &new)], None, None), None);
+        let layout = new.replace(", features = [\"x\"]", ", features = [\"y\"]");
+        assert!(why_not(&[change("Cargo.toml", old, &layout)], None, None).is_some());
+        let comment = format!("{new}# extra\n");
+        assert!(why_not(&[change("Cargo.toml", old, &comment)], None, None).is_some());
     }
 
     /// ci-setup's `index.js` reads `binary.json` to choose which binary it downloads and checks: tinkworks/release-plan#48.

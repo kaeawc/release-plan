@@ -457,15 +457,33 @@ struct Bumped {
 fn bump_write(root: &Path, released: &Version) -> anyhow::Result<Bumped> {
     let text = read(&root.join("Cargo.toml"))?;
     let main = manifest::version(&text).context("Cargo.toml")?;
-    let name = manifest::name(&text).context("Cargo.toml")?.context("Cargo.toml has no [package] name, so its own entries are unknown")?;
+    let name = manifest::name(&text).context("Cargo.toml")?;
     let next = bump::next_version(&main, released)?;
+    let lock = read_if_there(&root.join("Cargo.lock"))?;
+    let readme_names: Vec<String> = if let Some(name) = &name {
+        vec![name.clone()]
+    } else {
+        let mut names: Vec<String> = manifest::pins(&text).context("Cargo.toml")?.into_iter().map(|(name, _)| name).collect();
+        if let Some(lock) = &lock {
+            names.extend(bump::own_names(lock).context("Cargo.lock")?);
+        }
+        names.sort();
+        names.dedup();
+        names
+    };
     let mut files = vec![("Cargo.toml", text.clone(), bump::manifest(&text, &next).context("Cargo.toml")?)];
-    if let Some(lock) = read_if_there(&root.join("Cargo.lock"))? {
-        let new = bump::lockfile(&lock, &name, &next).context("Cargo.lock")?;
+    if let Some(lock) = lock {
+        let new = match &name {
+            Some(name) => bump::lockfile(&lock, name, &next).context("Cargo.lock")?,
+            None => bump::workspace_lockfile(&lock, &next).context("Cargo.lock")?,
+        };
         files.push(("Cargo.lock", lock, new));
     }
     if let Some(readme) = read_if_there(&root.join("README.md"))? {
-        let new = bump::readme(&readme, &name, released).context("README.md")?;
+        let mut new = readme.clone();
+        for name in &readme_names {
+            new = bump::readme(&new, name, released).context("README.md")?;
+        }
         files.push(("README.md", readme, new));
     }
     // Everything is worked out before anything is written.
