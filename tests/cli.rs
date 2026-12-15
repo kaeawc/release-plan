@@ -652,3 +652,71 @@ fn scope_refuses_a_symlink_and_a_mode_change() {
     let (code, out) = release_plan(&root, &["scope", "--base", "HEAD^", "--head", "HEAD"]);
     assert_eq!((code, out.as_str()), (Some(0), "only=false\nwhy=README.md: its mode changes, 100644 to 100755\n"));
 }
+
+/// Runs the binary in `root`; returns its exit code, stdout and stderr.
+fn release_plan_err(root: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_release-plan")).arg("-C").arg(root).args(args).output().expect("run release-plan");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// changelog.sh's own end-to-end test (rust-build `apps/rb/tests/e2e.rs`), on the binary.
+#[test]
+fn changelog_cut_folds_fragments_in_by_kind_and_deletes_them() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("changelog-fragments");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("changelog.d")).expect("mkdir");
+    let write = |path: &str, text: &str| std::fs::write(root.join(path), text).expect("write");
+    let run = |args: &[&str]| release_plan_err(&root, args);
+    assert_eq!(run(&["changelog", "check"]).0, Some(0), "an empty changelog.d is fine");
+    assert_eq!(run(&["changelog", "section", "0.1.0"]).0, Some(2), "no CHANGELOG.md");
+    write("CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- the thing\n\n## [0.1.0] - 2026-01-01\n\n- first\n");
+    write("changelog.d/README.md", "not a fragment\n");
+    write("changelog.d/b-retry.fixed.md", "- retry \\[no longer\\] panics\n");
+    write("changelog.d/a-cache.fixed.md", "- cache\n  keeps its entries\n");
+    write("changelog.d/zz-api.added.md", "- a new API\n");
+    assert_eq!(run(&["changelog", "check"]), (Some(0), String::new(), String::new()));
+    assert_eq!(run(&["changelog", "cut", "0.2.0", "2026-12-12"]), (Some(0), String::new(), String::new()));
+    let section = "### Added\n\n- a new API\n\n### Fixed\n\n- the thing\n- cache\n  keeps its entries\n- retry \\[no longer\\] panics\n";
+    assert_eq!(run(&["changelog", "section", "0.2.0"]), (Some(0), section.into(), String::new()));
+    assert_eq!(run(&["changelog", "section", "0.1.0"]).1, "- first\n");
+    assert_eq!(run(&["changelog", "section", "9.9.9"]), (Some(0), String::new(), String::new()), "no such version");
+    let left: Vec<_> = std::fs::read_dir(root.join("changelog.d")).expect("read").map(|e| e.expect("entry").file_name()).collect();
+    assert_eq!(left, ["README.md"], "the fragments are folded in and deleted");
+
+    // Nothing left to cut, and 0.2.0 is out.
+    let (code, _, err) = run(&["changelog", "cut", "0.3.0", "2026-12-13"]);
+    assert!(code == Some(1) && err.contains("nothing under '## [Unreleased]'"), "{err}");
+    let (code, _, err) = run(&["changelog", "cut", "0.2.0", "2026-12-13"]);
+    assert!(code == Some(1) && err.contains("already has a [0.2.0] section"), "{err}");
+
+    // A bad fragment, or anything else in the directory, fails the check and stops the cut, which then changes nothing.
+    let before = std::fs::read_to_string(root.join("CHANGELOG.md")).expect("read");
+    write("changelog.d/x.misc.md", "- x\n");
+    write("changelog.d/y.fixed.md", "prose\n");
+    std::fs::create_dir(root.join("changelog.d/sub")).expect("mkdir");
+    let (code, _, err) = run(&["changelog", "check"]);
+    let want = "release-plan: changelog.d/x.misc.md: name it <slug>.<kind>.md, kind one of: added changed deprecated removed fixed security\n\
+                release-plan: changelog.d/y.fixed.md: write '- ' bullets (continuation lines indented), nothing else\n\
+                release-plan: changelog.d/sub: only changelog.d/<slug>.<kind>.md files belong here\n";
+    assert_eq!((code, err.as_str()), (Some(1), want));
+    let (code, _, err) = run(&["changelog", "cut", "0.3.0", "2026-12-14"]);
+    assert_eq!((code, err.as_str()), (Some(1), want));
+    assert_eq!(std::fs::read_to_string(root.join("CHANGELOG.md")).expect("read"), before);
+    assert!(root.join("changelog.d/x.misc.md").exists());
+    std::fs::remove_dir_all(root.join("changelog.d")).expect("rm");
+    assert_eq!(run(&["changelog", "check"]).0, Some(2), "no changelog.d");
+}
+
+/// The commands there were before `changelog`, unchanged, and `changelog`'s own.
+#[test]
+fn the_commands_are_listed() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let commands = |args: &[&str]| -> Vec<String> {
+        let help = release_plan(root, args).1;
+        let list = help.split("Commands:\n").nth(1).expect("a command list").to_owned();
+        list.lines().take_while(|l| l.starts_with("  ")).filter_map(|l| l.split_whitespace().next()).map(str::to_owned).collect()
+    };
+    let top = ["tag", "push", "pr", "manual", "check", "pick", "lock", "bump", "scope", "changelog", "help"];
+    assert_eq!(commands(&["--help"]), top);
+    assert_eq!(commands(&["changelog", "--help"]), ["check", "cut", "section", "help"]);
+}

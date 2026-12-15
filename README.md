@@ -78,6 +78,25 @@ It isn't part of `check`, which runs on every pull request, including before a v
 `check` compares the exact versions the workspace pins its own crates to (`[workspace.dependencies]` with a `path` and a
 `version`), and any other manifests you name. With neither, there is nothing to check, and that is an error.
 
+## Changelog fragments
+
+One file per user-visible change, `changelog.d/<slug>.<kind>.md`, so two pull requests never edit the same lines of
+`CHANGELOG.md` ([Keep a Changelog](https://keepachangelog.com)). The kind is `added`, `changed`, `deprecated`,
+`removed`, `fixed` or `security`; the file holds one or more `- ` bullets, continuation lines indented. `README.md` there
+is not a fragment.
+
+```bash
+release-plan changelog check                    # every fragment is named and written so, and nothing else is there
+release-plan changelog cut 1.2.0 2026-12-15     # at a release: fold them in under `## [1.2.0] - 2026-12-15`
+release-plan changelog section 1.2.0            # that version's entries, for the release notes
+```
+
+`cut` moves the entries under `## [Unreleased]` and the fragments' under the new section, kind by kind (Unreleased's
+first, then the fragments' in file-name order), leaves Unreleased empty and deletes the fragments. It refuses, and
+changes nothing, when a fragment is malformed, something else is in `changelog.d/`, an Unreleased entry isn't under a
+`### Added`-style heading for a kind, the version already has a section, or there is nothing to release. `section`
+prints nothing for a version without a section; with no `CHANGELOG.md` it is an error.
+
 ## Release from green
 
 A release dispatched by hand from `main` tags C, the newest `main` commit whose own CI run passed, as it is, under a
@@ -213,8 +232,8 @@ is `only=false`, and CI runs in full.
 | Code | Meaning |
 | --- | --- |
 | 0 | Decided, or the versions agree; also `refuse`, `wait` and `only=false` |
-| 1 | `check`: the versions disagree |
-| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read |
+| 1 | `check`: the versions disagree; `changelog check` or `cut`: a fragment or the changelog is refused |
+| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read, no `CHANGELOG.md` for `changelog cut` or `section`, no `changelog.d/` for `changelog check` |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge
@@ -227,7 +246,8 @@ release-plan = { version = "0.3", default-features = false }
 ```
 
 `decide` takes the facts and returns the mode and the reason, and `manifest::version` reads a `Cargo.toml`'s text.
-`lock::decide`, `pick::decide`, `bump` and `scope::why_not` are the release from green.
+`lock::decide`, `pick::decide`, `bump` and `scope::why_not` are the release from green, and `fragments` the changelog's
+fragments.
 Neither runs git nor reads files: gathering the facts is the caller's. Without the default features it needs only
 `semver` and `toml`. [The docs](https://docs.rs/release-plan) have an example.
 
