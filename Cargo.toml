@@ -21,12 +21,14 @@ required-features = ["cli"]
 # The command needs `cli`; without it, what is left is the library.
 [features]
 default = ["cli"]
-cli = ["dep:anyhow", "dep:clap"]
+cli = ["dep:anyhow", "dep:clap", "dep:serde_json"]
 
 [dependencies]
 anyhow = { version = "1", optional = true }
 clap = { version = "4", optional = true, default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 semver = "1"
+# The command's `gather` reads the GitHub API's JSON; the library's decisions need none.
+serde_json = { version = "1", optional = true, default-features = false, features = ["std"] }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 # toml's own lexer, to refuse what would end the process in its parser.
 toml_parser = { version = "1.1.7", default-features = false }

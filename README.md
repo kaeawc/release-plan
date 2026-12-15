@@ -109,6 +109,7 @@ The workflow reads GitHub and writes to it; these four commands make its decisio
 | `pick` | Which commit to release | `mode=release\|wait\|refuse`, `why=`, `c=`, `version=`, `tag=`, `behind=`, `hours=`, `left-out=` |
 | `bump` | The version `main` moves to, written into the files | `version=`, `changed=` |
 | `scope` | Whether a diff only moves versions | `only=true\|false`, `why=` |
+| `gather` | The workflow's reads from the GitHub API, for `lock` and `pick` | `owner=`…, or the commits file and `highest=` |
 
 ### lock
 
@@ -227,13 +228,40 @@ No file may change its mode, and none added or changed may be a symbolic link. A
 `only=false`. Anything else, nothing at all included,
 is `only=false`, and CI runs in full.
 
+### gather
+
+```bash
+release-plan gather lock --run "$GITHUB_RUN_ID"   # owner=, then owner-status=, held=, tag-run= for another run's lock
+release-plan gather pick --commits commits.txt [--require <sha>] [--max-commits 10] [--override <reason>]
+```
+
+`gather` runs `gh` in the checkout — the repository `$GITHUB_REPOSITORY` names, else the `origin` remote — and
+prints the facts `lock` and `pick` take, nothing more:
+
+- `gather lock` reads the `release-in-progress` branch, the commit it is on, and, when that names another run, that
+  run, the `Cargo.toml` at the lock commit's parent, and the tag of its version. It prints `owner=none` with no lock,
+  `owner=unknown` for one that names no run, `owner=<id>` alone for this run's own lock, and all four lines otherwise,
+  named as `lock`'s flags are: feed them straight back (`--owner … --owner-status … --held … --tag-run …`), and
+  `--held` makes `lock` compare `main`'s version itself. An owner run that can't be read is `owner-status=unknown`,
+  as the workflow read it; anything else that can't be read is exit 2, and nothing is printed.
+- `gather pick` walks `main`'s first-parent history from `--tip` (default `HEAD`), asking `ci.yml` for its newest
+  push run on `main` at each commit: no run is `none`, one that hasn't finished is `pending`, `success` and
+  `cancelled` stay themselves, every other conclusion is `failure`. It stops at the first green one once a
+  `--require`d commit has been listed, and, with no `--override`, one past `--max-commits` — `pick`'s window — so the
+  list it writes is the list `pick` judges. The lines go to `--commits` (`-` is stdout, with `highest=` after them);
+  `highest=` is the highest `X.Y.Z` version that has a tag, or `none`.
+
+`gather` writes nothing to GitHub. Taking and deleting the lock, and re-running a run's jobs, stay the workflow's;
+only the reads moved. A read that fails, or an answer that isn't the shape the API gives, is exit 2 naming what
+couldn't be read — never a guess at the fact. So is there being no `gh` on the `PATH`.
+
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | 0 | Decided, or the versions agree; also `refuse`, `wait` and `only=false` |
 | 1 | `check`: the versions disagree; `changelog check` or `cut`: a fragment or the changelog is refused |
-| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read, no `CHANGELOG.md` for `changelog cut` or `section`, no `changelog.d/` for `changelog check` |
+| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read, no `CHANGELOG.md` for `changelog cut` or `section`, no `changelog.d/` for `changelog check`, a fact `gather` reads from the API that can't be read or isn't right |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge
@@ -249,7 +277,8 @@ release-plan = { version = "0.3", default-features = false }
 `lock::decide`, `pick::decide`, `bump` and `scope::why_not` are the release from green, and `fragments` the changelog's
 fragments.
 Neither runs git nor reads files: gathering the facts is the caller's. Without the default features it needs only
-`semver` and `toml`. [The docs](https://docs.rs/release-plan) have an example.
+`semver` and `toml`; the `cli` feature the command uses adds `gather`, which reads the API's JSON answers as text, and
+`serde_json` with it. [The docs](https://docs.rs/release-plan) have an example.
 
 A manifest can be a stranger's: one over 1 MiB, with values nested more than 32 deep or with a version of more than 255
 bytes is an error, for the command too. The TOML parser alone can run out of stack on 2 KB, which ends the process.
