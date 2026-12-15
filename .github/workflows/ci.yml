@@ -80,7 +80,7 @@ jobs:
     timeout-minutes: 10
     steps:
       # The code, the pinned toolchain and the dependency cache, at the same time. The last steps save what it missed.
-      - uses: tinkworks/ci-setup@8ce5b2eabbefc963f45377bf8befe4baad3a087a # v0.3.8
+      - uses: tinkworks/ci-setup@915153a088556f9209486c2d9009c9781b9e349c # v0.3.9
         id: setup
         with:
           sha: ${{ inputs.ref }}
@@ -164,7 +164,7 @@ jobs:
       RUSTUP_TOOLCHAIN: stable # the runner's own: cargo only reads metadata here, so don't download the pinned one
     steps:
       # The code, and the sibling tools on PATH, each checked against the SHA-256 this release pins. No Rust here.
-      - uses: tinkworks/ci-setup@8ce5b2eabbefc963f45377bf8befe4baad3a087a # v0.3.8
+      - uses: tinkworks/ci-setup@915153a088556f9209486c2d9009c9781b9e349c # v0.3.9
         with:
           sha: ${{ inputs.ref }}
           fetch-depth: 2 # a pull request's merge commit and the main it was merged into
