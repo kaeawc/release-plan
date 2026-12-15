@@ -1043,7 +1043,7 @@ fn release_plan_stdin(root: &Path, args: &[&str], stdin: &str) -> (Option<i32>, 
     (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
-/// fragment.sh's judgements, on the binary: shipped code needs an entry that is there, a label, Dependabot, or a
+/// fragment.sh's judgments, on the binary: shipped code needs an entry that is there, a label, Dependabot, or a
 /// `No changelog: <reason>` line.
 #[test]
 fn changelog_need_is_satisfied_by_an_entry_a_label_dependabot_or_the_body() {
