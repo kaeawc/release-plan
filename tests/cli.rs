@@ -921,7 +921,8 @@ fn bump_open_pr_makes_the_commit_and_pull_request_through_the_api() {
     git(&root, &["remote", "add", "origin", "https://github.com/example/repo.git"]);
     let path = bump_pr_fixtures(&root);
     let fx = root.join("fake-gh");
-    let run = |args: &[&str]| release_plan_with_path(&root, args, &path, &[]);
+    // Pinned, because Actions itself sets GITHUB_REPOSITORY and it would name this repository, not the fixture's.
+    let run = |args: &[&str]| release_plan_with_path(&root, args, &path, &[("GITHUB_REPOSITORY", "example/repo")]);
     let body =
         |endpoint: &str| std::fs::read_to_string(fx.join(format!("body-repos_example_repo_{endpoint}.json"))).expect("read request body");
 
@@ -978,7 +979,7 @@ fn bump_open_pr_refuses_other_changes_and_commits_the_included_ones() {
     git(&root, &["remote", "add", "origin", "https://github.com/example/repo.git"]);
     let path = bump_pr_fixtures(&root);
     let fx = root.join("fake-gh");
-    let run = |args: &[&str]| release_plan_with_path(&root, args, &path, &[]);
+    let run = |args: &[&str]| release_plan_with_path(&root, args, &path, &[("GITHUB_REPOSITORY", "example/repo")]);
 
     // Another change in the tree is refused before any API call, and nothing is printed.
     std::fs::write(root.join("src/main.rs"), "fn main() { evil() }\n").expect("write");
