@@ -1026,6 +1026,76 @@ fn write_refs_tags_empty(fx: &Path) {
     std::fs::write(fx.join("refs-tags.json"), "[]\n").expect("write tags");
 }
 
+/// Runs the binary in `root` with `stdin` piped in; returns its exit code, stdout and stderr.
+fn release_plan_stdin(root: &Path, args: &[&str], stdin: &str) -> (Option<i32>, String, String) {
+    use std::io::Write as _;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_release-plan"))
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run release-plan");
+    child.stdin.take().expect("stdin").write_all(stdin.as_bytes()).expect("write stdin");
+    let out = child.wait_with_output().expect("wait");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// fragment.sh's judgments, on the binary: shipped code needs an entry that is there, a label, Dependabot, or a
+/// `No changelog: <reason>` line.
+#[test]
+fn changelog_need_is_satisfied_by_an_entry_a_label_dependabot_or_the_body() {
+    let root = repo("changelog-need");
+    let run = |args: &[&str], stdin: &str| release_plan_stdin(&root, args, stdin);
+    let shipped = "src/main.rs\n";
+
+    let (code, out, err) = run(&["changelog", "need"], shipped);
+    assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
+    assert!(err.contains("src/main.rs") && err.contains("Add changelog.d/"), "{err}");
+
+    // A fragment that is there satisfies it; one only named in the diff does not — it was deleted or moved away.
+    let (code, _, _) = run(&["changelog", "need"], "src/main.rs\nchangelog.d/x.added.md\n");
+    assert_eq!(code, Some(1));
+    std::fs::create_dir_all(root.join("changelog.d")).expect("mkdir");
+    std::fs::write(root.join("changelog.d/x.added.md"), "- x\n").expect("write fragment");
+    assert_eq!(
+        run(&["changelog", "need"], "src/main.rs\nchangelog.d/x.added.md\n"),
+        (Some(0), "changelog: fragment present\n".into(), String::new())
+    );
+    // The directory's README is not an entry.
+    assert_eq!(run(&["changelog", "need"], "src/main.rs\n").0, Some(1));
+
+    assert_eq!(run(&["changelog", "need", "--labels", "bug,no-changelog"], shipped).1, "changelog: labeled no-changelog\n");
+    assert_eq!(run(&["changelog", "need", "--author", "dependabot[bot]"], shipped).1, "changelog: Dependabot bump\n");
+    assert_eq!(
+        run(&["changelog", "need", "--body", "why\nNo changelog: internal"], shipped).1,
+        "changelog: the PR body says why there is no entry\n"
+    );
+    assert_eq!(run(&["changelog", "need", "--body", "No changelog:"], shipped).0, Some(1), "a reason is owed");
+
+    // Nothing shipped, nothing owed; and the path list may come from a file.
+    assert_eq!(run(&["changelog", "need"], "docs/guide.md\n").1, "changelog: no shipped code changed\n");
+    std::fs::write(root.join("changed.txt"), "src/main.rs\n").expect("write list");
+    assert_eq!(run(&["changelog", "need", "--changed", "changed.txt"], "").0, Some(1));
+    assert_eq!(run(&["changelog", "need", "--changed", "-"], shipped).0, Some(1));
+
+    // The repository's path list is flags: --shipped replaces the defaults, --not-shipped adds to tests/benches.
+    assert_eq!(run(&["changelog", "need", "--shipped", "crates/"], shipped).1, "changelog: no shipped code changed\n");
+    assert_eq!(run(&["changelog", "need"], "crates/tot/tests/e2e.rs\n").1, "changelog: no shipped code changed\n");
+    assert_eq!(run(&["changelog", "need"], "crates/tot-testkit/src/lib.rs\n").0, Some(1));
+    assert_eq!(
+        run(&["changelog", "need", "--not-shipped", "crates/tot-testkit/*"], "crates/tot-testkit/src/lib.rs\n").1,
+        "changelog: no shipped code changed\n"
+    );
+    // And tests/benches are still excluded alongside a repository's own glob.
+    assert_eq!(
+        run(&["changelog", "need", "--not-shipped", "crates/tot-testkit/*"], "crates/tot/tests/e2e.rs\n").1,
+        "changelog: no shipped code changed\n"
+    );
+}
+
 /// The commands there were before `changelog`, unchanged, and `changelog`'s own.
 #[test]
 fn the_commands_are_listed() {
@@ -1037,6 +1107,6 @@ fn the_commands_are_listed() {
     };
     let top = ["tag", "push", "pr", "manual", "check", "pick", "lock", "bump", "scope", "changelog", "gather", "help"];
     assert_eq!(commands(&["--help"]), top);
-    assert_eq!(commands(&["changelog", "--help"]), ["check", "cut", "section", "help"]);
+    assert_eq!(commands(&["changelog", "--help"]), ["check", "cut", "section", "need", "help"]);
     assert_eq!(commands(&["gather", "--help"]), ["lock", "pick", "help"]);
 }

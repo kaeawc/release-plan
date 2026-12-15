@@ -97,6 +97,21 @@ changes nothing, when a fragment is malformed, something else is in `changelog.d
 `### Added`-style heading for a kind, the version already has a section, or there is nothing to release. `section`
 prints nothing for a version without a section; with no `CHANGELOG.md` it is an error.
 
+`changelog need` asks the question a pull request's CI asks while the author has the context — does a change to
+shipped code say what changed for users? It reads the changed paths from stdin (or `--changed`), as `fragment.sh`
+did, and passes when no shipped code changed, a fragment that is in the checkout was added (or `CHANGELOG.md`
+touched), the `no-changelog` label is on, the author is Dependabot, or the body has a `No changelog: <reason>` line:
+
+```bash
+git diff --name-only --no-renames HEAD^1 HEAD | release-plan changelog need \
+  --shipped crates/ --shipped apps/ --not-shipped 'crates/my-tool-testkit/*' \
+  --labels "$LABELS" --author "$AUTHOR" --body "$PR_BODY"   # exit 1, naming the shipped paths, when an entry is owed
+```
+
+Which paths are shipped is the repository's own list, as flags: `--shipped` prefixes replace the defaults
+(`crates/`, `apps/`, `src/`), and `--not-shipped` `*` globs (any run of characters, `/` included) come on top of
+`*/tests/*` and `*/benches/*` and win over `--shipped`.
+
 ## Release from green
 
 A release dispatched by hand from `main` tags C, the newest `main` commit whose own CI run passed, as it is, under a
