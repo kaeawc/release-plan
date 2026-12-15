@@ -1069,7 +1069,7 @@ fn fake_gh(root: &Path) -> PathBuf {
         *\"pr list\"*) if [ -f \"$fx/prlist.json\" ]; then cat \"$fx/prlist.json\"; else echo '[]'; fi ;;\n\
         *\"pr edit\"*) printf '%s' \"$*\" > \"$fx/pr-edit.txt\" ;;\n\
         *\"pr create\"*) printf '%s' \"$*\" > \"$fx/pr-create.txt\"; show prcreate.txt ;;\n\
-        *actions/workflows/ci.yml/runs*) sha=$(printf %s \"$*\" | sed -n 's/.*head_sha=\\([0-9a-f]*\\).*/\\1/p'); show \"verdict-$sha.json\" ;;\n\
+        *actions/workflows/ci.yml/runs*) sha=$(printf %s \"$*\" | sed -n 's/.*head_sha=\\([0-9a-f]*\\).*/\\1/p'); n=$(cat \"$fx/verdict-count-$sha\" 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"$fx/verdict-count-$sha\"; if [ -f \"$fx/verdict-$sha-$n.json\" ]; then show \"verdict-$sha-$n.json\"; else show \"verdict-$sha.json\"; fi ;;\n\
         *actions/runs/*) show run.json ;;\n\
         *contents/Cargo.toml*) show cargo.toml ;;\n\
         *git/tags/*) show tagobj.json ;;\n\
@@ -1124,33 +1124,51 @@ fn gather_lock_reads_the_facts_lock_decides_from() {
     let (lock_sha, parent, tagobj, tag_commit) = ("a".repeat(40), "b".repeat(40), "c".repeat(40), "d".repeat(40));
     write("refs-lock.json", &format!(r#"[{{"ref":"refs/heads/release-in-progress","object":{{"sha":"{lock_sha}","type":"commit"}}}}]"#));
     write("commit.json", &format!(r#"{{"message":"release lock: run 111\n","parents":[{{"sha":"{parent}"}}]}}"#));
-    // Only the lock is read for this run's own lock: no other fixture exists to read.
-    assert_eq!(run(&["gather", "lock", "--run", "111"]), (Some(0), "owner=111\n".into(), String::new()));
-
     write("cargo.toml", "[package]\nversion = \"1.0.0\"\n");
+    // This run's own lock: parent and the version at C, so the pick job can resume C and cleanup knows `held`.
+    assert_eq!(
+        run(&["gather", "lock", "--run", "111"]),
+        (Some(0), format!("lock={lock_sha}\nowner=111\nparent={parent}\nheld=1.0.0\n"), String::new())
+    );
+
     write("run.json", r#"{"status":"completed","conclusion":"success"}"#);
     write("refs-tag.json", &format!(r#"[{{"ref":"refs/tags/v1.0.0","object":{{"sha":"{tagobj}","type":"tag"}}}}]"#));
     write("tagobj.json", &format!(r#"{{"object":{{"sha":"{tag_commit}","type":"commit"}},"message":"release: run 111\n"}}"#));
-    let want = "owner=111\nowner-status=success\nheld=1.0.0\ntag-run=111\n";
-    assert_eq!(run(&["gather", "lock", "--run", "999"]), (Some(0), want.into(), String::new()));
+    let want = format!("lock={lock_sha}\nowner=111\nowner-status=success\nheld=1.0.0\ntag-run=111\n");
+    assert_eq!(run(&["gather", "lock", "--run", "999"]), (Some(0), want, String::new()));
     assert!(lock_at("success", "111").starts_with("action=delete\n"), "main is past 1.0.0 and the tag names the owner");
+
+    // `gather tag` reads the same annotated tag: its target commit and the run the annotation names.
+    assert_eq!(run(&["gather", "tag", "--version", "1.0.0"]), (Some(0), format!("commit={tag_commit}\ntag-run=111\n"), String::new()));
+    write("refs-tags.json", "[]\n");
+    assert_eq!(run(&["gather", "tag", "--version", "1.0.1"]), (Some(0), "tag-run=none\n".into(), String::new()));
 
     // An owner still running is refused by `lock`, and so is one that can't be read.
     write("run.json", r#"{"status":"in_progress","conclusion":null}"#);
-    assert_eq!(run(&["gather", "lock", "--run", "999"]).1, "owner=111\nowner-status=in_progress\nheld=1.0.0\ntag-run=111\n");
+    assert_eq!(
+        run(&["gather", "lock", "--run", "999"]).1,
+        format!("lock={lock_sha}\nowner=111\nowner-status=in_progress\nheld=1.0.0\ntag-run=111\n")
+    );
     assert!(lock_at("in_progress", "111").starts_with("action=refuse\n"));
     std::fs::remove_file(fx.join("run.json")).expect("rm");
-    assert_eq!(run(&["gather", "lock", "--run", "999"]).1, "owner=111\nowner-status=unknown\nheld=1.0.0\ntag-run=111\n");
+    assert_eq!(
+        run(&["gather", "lock", "--run", "999"]).1,
+        format!("lock={lock_sha}\nowner=111\nowner-status=unknown\nheld=1.0.0\ntag-run=111\n")
+    );
     assert!(lock_at("unknown", "111").starts_with("action=refuse\n"));
 
     // A lightweight tag names no run, and `lock` leaves that release to a person.
     write("refs-tag.json", &format!(r#"[{{"ref":"refs/tags/v1.0.0","object":{{"sha":"{tag_commit}","type":"commit"}}}}]"#));
-    assert_eq!(run(&["gather", "lock", "--run", "999"]).1, "owner=111\nowner-status=unknown\nheld=1.0.0\ntag-run=unknown\n");
+    assert_eq!(run(&["gather", "tag", "--version", "1.0.0"]), (Some(0), format!("commit={tag_commit}\ntag-run=unknown\n"), String::new()));
+    assert_eq!(
+        run(&["gather", "lock", "--run", "999"]).1,
+        format!("lock={lock_sha}\nowner=111\nowner-status=unknown\nheld=1.0.0\ntag-run=unknown\n")
+    );
     assert!(lock_at("unknown", "unknown").starts_with("action=refuse\n"));
 
     // A lock that names no run stops at `owner=unknown`.
     write("commit.json", &format!(r#"{{"message":"an ordinary commit","parents":[{{"sha":"{parent}"}}]}}"#));
-    assert_eq!(run(&["gather", "lock", "--run", "999"]), (Some(0), "owner=unknown\n".into(), String::new()));
+    assert_eq!(run(&["gather", "lock", "--run", "999"]), (Some(0), format!("lock={lock_sha}\nowner=unknown\n"), String::new()));
 
     // What can't be read is exit 2, prints nothing, and names what it was reading.
     write("commit.json", &format!(r#"{{"message":"release lock: run 111\n","parents":[{{"sha":"{parent}"}}]}}"#));
@@ -1227,6 +1245,36 @@ fn gather_pick_lists_the_verdicts_pick_decides_from() {
     assert_eq!(code, Some(0));
     assert_eq!(out.lines().count(), 3, "two commits and the highest line, on stdout together: {out}");
     assert!(out.ends_with("highest=none\n"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn gather_pick_waits_for_the_tip_when_asked() {
+    let root = repo("gather-pick-wait");
+    git(&root, &["remote", "add", "origin", "https://github.com/example/repo.git"]);
+    let bin = fake_gh(&root);
+    let path = PathBuf::from(format!("{}:/usr/bin:/bin", bin.display()));
+    let fx = root.join("fake-gh");
+    let tip = head(&root, "HEAD");
+    let verdict_text =
+        |status: &str, conclusion: &str| format!(r#"{{"workflow_runs":[{{"status":{status:?},"conclusion":{conclusion}}}]}}"#);
+    // The first check is pending, the second green; the walk's own read (the third) is the default fixture.
+    std::fs::write(fx.join(format!("verdict-{tip}-1.json")), verdict_text("in_progress", "null")).expect("write");
+    std::fs::write(fx.join(format!("verdict-{tip}-2.json")), verdict_text("completed", r#""success""#)).expect("write");
+    std::fs::write(fx.join(format!("verdict-{tip}.json")), verdict_text("completed", r#""success""#)).expect("write");
+    write_refs_tags_empty(&fx);
+    let (code, out, err) = release_plan_with_path(
+        &root,
+        &["gather", "pick", "--commits", "waited.txt", "--wait-minutes", "3", "--poll-seconds", "0"],
+        &path,
+        &[],
+    );
+    assert_eq!((code, out.as_str()), (Some(0), "highest=none\n"), "{err}");
+    let lines: Vec<String> = std::fs::read_to_string(root.join("waited.txt")).expect("read commits").lines().map(str::to_owned).collect();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].starts_with(&tip) && lines[0].ends_with(" success"), "{lines:?}");
+    let calls = std::fs::read_to_string(fx.join("calls.log")).expect("read calls");
+    assert_eq!(calls.matches(&format!("head_sha={tip}")).count(), 3, "two waited checks and the walk's read: {calls}");
 }
 
 /// The fixtures and PATH for `bump --open-pr` against a fake `gh`: a tree and a commit are created, the branch is
@@ -1457,5 +1505,5 @@ fn the_commands_are_listed() {
     assert_eq!(commands(&["--help"]), top);
     assert_eq!(commands(&["publish", "--help"]), ["list", "pending", "package", "semver", "help"]);
     assert_eq!(commands(&["changelog", "--help"]), ["check", "cut", "section", "need", "help"]);
-    assert_eq!(commands(&["gather", "--help"]), ["lock", "pick", "help"]);
+    assert_eq!(commands(&["gather", "--help"]), ["lock", "pick", "tag", "help"]);
 }

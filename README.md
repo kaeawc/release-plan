@@ -260,25 +260,33 @@ is `only=false`, and CI runs in full.
 ### gather
 
 ```bash
-release-plan gather lock --run "$GITHUB_RUN_ID"   # owner=, then owner-status=, held=, tag-run= for another run's lock
-release-plan gather pick --commits commits.txt [--require <sha>] [--max-commits 10] [--override <reason>]
+release-plan gather lock --run "$GITHUB_RUN_ID"   # lock=, owner=, then owner-status=/held=/tag-run= for another run's
+release-plan gather pick --commits commits.txt [--require <sha>] [--max-commits 10] [--override <reason>] [--wait-minutes 45]
+release-plan gather tag --version 0.4.3           # tag-run=none, or commit= and tag-run=<run id|unknown>
 ```
 
 `gather` runs `gh` in the checkout — the repository `$GITHUB_REPOSITORY` names, else the `origin` remote — and
 prints the facts `lock` and `pick` take, nothing more:
 
-- `gather lock` reads the `release-in-progress` branch, the commit it is on, and, when that names another run, that
-  run, the `Cargo.toml` at the lock commit's parent, and the tag of its version. It prints `owner=none` with no lock,
-  `owner=unknown` for one that names no run, `owner=<id>` alone for this run's own lock, and all four lines otherwise,
-  named as `lock`'s flags are: feed them straight back (`--owner … --owner-status … --held … --tag-run …`), and
-  `--held` makes `lock` compare `main`'s version itself. An owner run that can't be read is `owner-status=unknown`,
-  as the workflow read it; anything else that can't be read is exit 2, and nothing is printed.
+- `gather lock` reads the `release-in-progress` branch, the commit it is on, and, when that names a run, that
+  commit's parent and, for another run, that run's status, the version at the parent (`held=`) and the tag of its
+  version. It prints `owner=none` with no lock; otherwise `lock=<sha>` and `owner=`, with `owner=unknown` for a lock
+  that names no run; for this run's own lock `parent=<sha>` and `held=<version>` (the version at C) after it; for
+  another run `owner-status=`, `held=` and `tag-run=` — named as `lock`'s flags are: feed them straight back
+  (`--owner … --owner-status … --held … --tag-run …`), and `--held` makes `lock` compare `main`'s version itself. An
+  owner run that can't be read is `owner-status=unknown`, as the workflow read it; anything else that can't be read
+  is exit 2, and nothing is printed.
 - `gather pick` walks `main`'s first-parent history from `--tip` (default `HEAD`), asking `ci.yml` for its newest
   push run on `main` at each commit: no run is `none`, one that hasn't finished is `pending`, `success` and
-  `cancelled` stay themselves, every other conclusion is `failure`. It stops at the first green one once a
-  `--require`d commit has been listed, and, with no `--override`, one past `--max-commits` — `pick`'s window — so the
-  list it writes is the list `pick` judges. The lines go to `--commits` (`-` is stdout, with `highest=` after them);
-  `highest=` is the highest `X.Y.Z` version that has a tag, or `none`.
+  `cancelled` stay themselves, every other conclusion is `failure`. With `--wait-minutes`, it first polls the tip's
+  verdict every `--poll-seconds` (default 60) — waiting while pending, and while there is no run for the first five
+  checks — as the release workflow waited before walking. It stops at the first green one once a `--require`d commit
+  has been listed, and, with no `--override`, one past `--max-commits` — `pick`'s window — so the list it writes is
+  the list `pick` judges. The lines go to `--commits` (`-` is stdout, with `highest=` after them); `highest=` is the
+  highest `X.Y.Z` version that has a tag, or `none`.
+- `gather tag` reads `v<version>`: `tag-run=none` when there is no tag; otherwise `commit=<target sha>` and
+  `tag-run=<run id>` when it is annotated with a first line `release: run <id>`, or `tag-run=unknown` for a
+  lightweight tag or one that names no run.
 
 `gather` writes nothing to GitHub. Taking and deleting the lock, and re-running a run's jobs, stay the workflow's;
 only the reads moved. A read that fails, or an answer that isn't the shape the API gives, is exit 2 naming what
