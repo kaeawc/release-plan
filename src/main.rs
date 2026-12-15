@@ -193,6 +193,15 @@ enum PublishCmd {
     Package,
     /// `cargo semver-checks` for pending crates that already have a release, the baseline.
     Semver,
+    /// `name version` of every publishable crate with at least one release on the index.
+    Released,
+    /// `cargo semver-checks` for every released crate: as a minor release while its version is still the published
+    /// one, otherwise as its bump.
+    Api,
+    /// One `cargo publish --locked -p a -p b ...` for every pending crate. Refuses a dirty tree first.
+    Publish,
+    /// Names of publishable crates with no version on the index at all: trusted publishing can't create a crate.
+    Unpublished,
 }
 
 #[derive(Subcommand)]
@@ -938,17 +947,71 @@ fn publish_command(root: &Path, action: PublishCmd, index: &str) -> anyhow::Resu
                 )?;
             }
         }
+        PublishCmd::Released => {
+            for (krate, published) in index_versions(root, &crates, index)? {
+                if publish::released(&published) {
+                    print(krate);
+                }
+            }
+        }
+        PublishCmd::Api => {
+            let mut any = false;
+            for (krate, published) in index_versions(root, &crates, index)? {
+                if publish::released(&published) {
+                    any = true;
+                    cargo_run(
+                        root,
+                        &cargo,
+                        &publish::semver_args(&krate.name, &published, &krate.version),
+                        &format!("cargo semver-checks for {}", krate.name),
+                    )?;
+                }
+            }
+            if !any {
+                println!("no publishable crate has a release; nothing to check");
+            }
+        }
+        PublishCmd::Publish => {
+            let pending = pending_crates(root, &crates, index)?;
+            if pending.is_empty() {
+                println!("nothing to publish: every publishable crate is on the index");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let mut args: Vec<String> = vec!["publish".into(), "--locked".into()];
+            if let Some(flag) = dirty_flag(root)? {
+                args.push(flag);
+            }
+            for pending in &pending {
+                args.extend(["-p".into(), pending.name.clone()]);
+            }
+            cargo_run(root, &cargo, &args, "cargo publish")?;
+        }
+        PublishCmd::Unpublished => {
+            let pending = pending_crates(root, &crates, index)?;
+            for name in publish::unpublished(&pending) {
+                println!("{name}");
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-/// The pending crates, naming each already-published one as it is skipped, as the shell did.
-fn pending_crates(root: &Path, crates: &[publish::Crate], index: &str) -> anyhow::Result<Vec<publish::Pending>> {
+/// Each publishable crate with the versions the index has of it.
+fn index_versions<'a>(root: &Path, crates: &'a [publish::Crate], index: &str) -> anyhow::Result<Vec<(&'a publish::Crate, Vec<Version>)>> {
     let agent = index.contains("://").then(http_agent);
-    let mut pending = Vec::new();
+    let mut found = Vec::with_capacity(crates.len());
     for krate in crates {
         let text = index_text(root, index, &krate.name, agent.as_ref()).with_context(|| format!("look up {} on the index", krate.name))?;
         let published = publish::published_versions(&text).with_context(|| format!("look up {} on the index", krate.name))?;
+        found.push((krate, published));
+    }
+    Ok(found)
+}
+
+/// The pending crates, naming each already-published one as it is skipped, as the shell did.
+fn pending_crates(root: &Path, crates: &[publish::Crate], index: &str) -> anyhow::Result<Vec<publish::Pending>> {
+    let mut pending = Vec::new();
+    for (krate, published) in index_versions(root, crates, index)? {
         match publish::pending(krate, &published) {
             Some(pending_crate) => pending.push(pending_crate),
             None => eprintln!("{} {} is already on the index; skipping", krate.name, krate.version),

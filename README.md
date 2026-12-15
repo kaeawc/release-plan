@@ -295,10 +295,14 @@ couldn't be read — never a guess at the fact. So is there being no `gh` on the
 ## Publishing to crates.io
 
 ```bash
-release-plan publish list     # name version of every publishable workspace crate
-release-plan publish pending  # the ones whose version is not on the index yet
-release-plan publish package  # cargo package --locked for every publishable crate
-release-plan publish semver   # cargo semver-checks for pending crates that already have a release
+release-plan publish list         # name version of every publishable workspace crate
+release-plan publish pending      # the ones whose version is not on the index yet
+release-plan publish package      # cargo package --locked for every publishable crate
+release-plan publish semver       # cargo semver-checks for pending crates that already have a release
+release-plan publish released     # name version of every publishable crate with at least one release
+release-plan publish api          # cargo semver-checks for every released crate (minor while unbumped)
+release-plan publish publish      # one cargo publish --locked -p a -p b ... for every pending crate
+release-plan publish unpublished  # names of publishable crates with no release on the index at all
 ```
 
 A crate is publishable when it doesn't inherit or set `publish = false` (or name only other registries) — read from
@@ -306,11 +310,14 @@ A crate is publishable when it doesn't inherit or set `publish = false` (or name
 workflow runs this unconditionally. `--index` takes the sparse index's URL (default `https://index.crates.io`) or a
 local directory laid out the same way, which is how the tests run it. A crate not on the index is pending, one
 whose version is already there is skipped by name on stderr, and anything else the index or cargo answers is exit
-2 naming it: an index error must never read as "unpublished". `package` refuses a dirty tree by name (and passes
-`--allow-dirty` on a clean one, as the shell did for git-ignored generated files); `semver` skips a crate's first
-release, which has no baseline.
+2 naming it: an index error must never read as "unpublished". `package` and `publish` refuse a dirty tree by name
+(and pass `--allow-dirty` on a clean one, as the shell did for git-ignored generated files); `semver` skips a
+crate's first release, which has no baseline. `api` runs `cargo semver-checks check-release -p <crate>` for each
+released crate — with `--release-type minor` while its current version is still the published one, so any break
+fails, and as its bump once bumped — and `unpublished` is what `first-publish.sh` names as needing a first publish
+by hand.
 
-Publishing itself is `publish-crate`'s trusted-publishing step, not this one's: these four decide and check.
+Publishing itself is `publish-crate`'s trusted-publishing step, not this one's: these commands decide and check.
 
 ```bash
 release-plan publish-crate --name my-tool --version 0.4.0   # the workflow's OIDC token from its env, as below
