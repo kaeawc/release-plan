@@ -256,7 +256,7 @@ fn part(name: &str) -> bool {
 }
 
 /// Lowercase or uppercase hexadecimal, a full SHA.
-fn is_sha(text: &str) -> bool {
+pub(crate) fn is_sha(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -286,7 +286,7 @@ fn checked(text: &str, what: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn one(text: &str, what: &str) -> Result<Value, Error> {
+pub(crate) fn one(text: &str, what: &str) -> Result<Value, Error> {
     checked(text, what)?;
     serde_json::from_str(text).map_err(|e| Error(format!("{what}: not JSON ({e})")))
 }

@@ -1,6 +1,6 @@
 //! Decides what a push, tag or pull request would release, before anything builds.
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -8,7 +8,7 @@ use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 use semver::Version;
 
-use release_plan::{Changelog, Event, Policy, bump, decide, fragments, gather, lock, manifest, pick, scope};
+use release_plan::{Changelog, Event, Policy, apicommit, bump, decide, fragments, gather, lock, manifest, pick, scope};
 
 #[derive(Parser)]
 #[command(
@@ -117,6 +117,21 @@ enum Cmd {
         /// The version just released.
         #[arg(long, value_name = "VERSION")]
         released: semver::Version,
+        /// Also commit those files through the git data API, move `--branch` to the commit, and open or update its
+        /// pull request against `--base`. Reads and writes GitHub through `gh`; the repository is `$GITHUB_REPOSITORY`
+        /// or the `origin` remote, as `gather` reads it.
+        #[arg(long = "open-pr")]
+        open_pr: bool,
+        /// The branch the bump commit is put on.
+        #[arg(long, default_value = "release-bump")]
+        branch: String,
+        /// The branch the pull request opens against.
+        #[arg(long, default_value = "main")]
+        base: String,
+        /// A file the bump didn't write that the commit also carries when it differs from `HEAD`, such as the
+        /// `binary.json` copied from the released version's tag. Repeatable.
+        #[arg(long = "include", value_name = "PATH")]
+        includes: Vec<String>,
     },
     /// Whether the diff between two revisions only moves versions, as the bump after a release does.
     Scope {
@@ -258,7 +273,20 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             print!("{}", lock::decide(&lock::Facts { run, owner, status, tag, main_past })?);
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Bump { released } => bump_files(root, &released),
+        Cmd::Bump { released, open_pr, branch, base, includes } => {
+            let bumped = bump_write(root, &released)?;
+            let (mut changed, mut pr) = (bumped.changed.clone(), None);
+            if open_pr && let Some((number, committed)) = bump_open_pr(root, &released, &bumped.next, &branch, &base, &includes)? {
+                changed = committed;
+                pr = Some(number);
+            }
+            println!("version={}", bumped.next);
+            println!("changed={}", changed.join(" "));
+            if open_pr {
+                println!("pr={}", pr.map_or_else(|| "none".to_owned(), |n| n.to_string()));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Scope { base, head, binary_json } => only_versions(root, &base, &head, binary_json.as_deref()),
         Cmd::Changelog { action } => changelog(root, action),
         Cmd::Gather { action } => gather_facts(root, action),
@@ -320,9 +348,18 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// The files a bump writes, and so the ones its commit carries.
+const BUMP_FILES: [&str; 3] = ["Cargo.toml", "Cargo.lock", "README.md"];
+
+/// What a bump wrote: main's next version, and the files it changed to carry it.
+struct Bumped {
+    next: Version,
+    changed: Vec<String>,
+}
+
 /// Writes main's next version after `released` into Cargo.toml and Cargo.lock, and `released` into the README's pins
 /// that are below it.
-fn bump_files(root: &Path, released: &Version) -> anyhow::Result<ExitCode> {
+fn bump_write(root: &Path, released: &Version) -> anyhow::Result<Bumped> {
     let text = read(&root.join("Cargo.toml"))?;
     let main = manifest::version(&text).context("Cargo.toml")?;
     let name = manifest::name(&text).context("Cargo.toml")?.context("Cargo.toml has no [package] name, so its own entries are unknown")?;
@@ -341,9 +378,133 @@ fn bump_files(root: &Path, released: &Version) -> anyhow::Result<ExitCode> {
     for (path, _, new) in &files {
         std::fs::write(root.join(path), new).with_context(|| format!("write {path}"))?;
     }
-    println!("version={next}");
-    println!("changed={}", files.iter().map(|(p, _, _)| *p).collect::<Vec<_>>().join(" "));
-    Ok(ExitCode::SUCCESS)
+    Ok(Bumped { next, changed: files.iter().map(|(p, _, _)| (*p).to_owned()).collect() })
+}
+
+/// `bump --open-pr`'s commit and pull request, through the git data API: the tree of what differs from `HEAD` among
+/// the bump's files and `--include`d ones, a commit on `HEAD`, `--branch` moved or created there, and the pull
+/// request against `--base` opened or edited. `None` when nothing differs — main already carries the bump, and the
+/// lock's cleanup is the workflow's to make then, as it was in shell. A rerun after a half-done run finds the same
+/// files still differing from `HEAD` and already-written files are not rewritten by `bump`, so it finishes the same
+/// commit, moves the branch, and edits the pull request that is open.
+fn bump_open_pr(
+    root: &Path,
+    released: &Version,
+    next: &Version,
+    branch: &str,
+    base: &str,
+    includes: &[String],
+) -> anyhow::Result<Option<(u64, Vec<String>)>> {
+    let branch = apicommit::branch_name(branch).context("--branch")?;
+    let base = apicommit::branch_name(base).context("--base")?;
+    let dirty = git(root, &["diff", "--name-only", "-z", "--"])?;
+    let dirty: Vec<String> = dirty.split_terminator('\0').filter(|p| !p.is_empty()).map(ToOwned::to_owned).collect();
+    for include in includes {
+        ensure!(dirty.contains(include), "--include `{include}` doesn't differ from HEAD, so there is nothing to carry for it");
+    }
+    let unexpected: Vec<&str> = dirty
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !BUMP_FILES.contains(p) && !includes.iter().map(String::as_str).any(|i| i == *p))
+        .collect();
+    ensure!(
+        unexpected.is_empty(),
+        "the working tree also changes {}: bump --open-pr commits only the bump's files{}; commit or stash the rest first",
+        unexpected.join(", "),
+        if includes.is_empty() { "" } else { " and --include files" }
+    );
+    let mut paths: Vec<String> = BUMP_FILES.iter().filter(|p| dirty.contains(&p.to_string())).copied().map(str::to_owned).collect();
+    for include in includes {
+        if !paths.contains(include) {
+            paths.push(include.clone());
+        }
+    }
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let slug = repo_slug(root)?;
+    let api = format!("repos/{slug}");
+    let texts: Vec<String> = paths.iter().map(|p| read(&root.join(p))).collect::<anyhow::Result<Vec<_>>>()?;
+    let files: Vec<apicommit::File<'_>> = paths.iter().zip(&texts).map(|(path, content)| apicommit::File { path, content }).collect();
+    let tip = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
+    let base_tree = git(root, &["rev-parse", "HEAD^{tree}"])?.trim().to_owned();
+    let title = apicommit::pr_title(next, released);
+    let tree_text = gh_input(
+        root,
+        &["api", "--method", "POST", &format!("{api}/git/trees"), "--input", "-"],
+        &apicommit::tree_body(&base_tree, &files)?,
+    )
+    .context("create the bump commit's tree")?;
+    let tree = apicommit::created_sha(&tree_text, "the created tree").context("create the bump commit's tree")?;
+    let commit_text = gh_input(
+        root,
+        &["api", "--method", "POST", &format!("{api}/git/commits"), "--input", "-"],
+        &apicommit::commit_body(&title, &tree, &tip)?,
+    )
+    .context("create the bump commit")?;
+    let commit = apicommit::created_sha(&commit_text, "the created commit").context("create the bump commit")?;
+    move_branch(root, &api, &branch, &commit)?;
+    let number = open_or_edit_pr(root, &slug, &branch, &base, next, released, &paths)?;
+    Ok(Some((number, paths)))
+}
+
+/// Moves `branch` to `commit` when it is there — forcefully, a rerun on a new tip superseding the old bump — and
+/// creates it there when it isn't.
+fn move_branch(root: &Path, api: &str, branch: &str, commit: &str) -> anyhow::Result<()> {
+    if gh_succeeds(root, &["api", &format!("{api}/git/ref/heads/{branch}")]) {
+        gh_input(
+            root,
+            &["api", "--method", "PATCH", &format!("{api}/git/refs/heads/{branch}"), "--input", "-"],
+            &apicommit::ref_update_body(commit)?,
+        )
+        .with_context(|| format!("move {branch} to the bump commit"))?;
+    } else {
+        gh_input(root, &["api", "--method", "POST", &format!("{api}/git/refs"), "--input", "-"], &apicommit::ref_body(branch, commit)?)
+            .with_context(|| format!("create {branch} at the bump commit"))?;
+    }
+    Ok(())
+}
+
+/// The bump pull request against `base` on `branch`: edited when one is open, opened when none is.
+fn open_or_edit_pr(
+    root: &Path,
+    slug: &str,
+    branch: &str,
+    base: &str,
+    next: &Version,
+    released: &Version,
+    paths: &[String],
+) -> anyhow::Result<u64> {
+    let title = apicommit::pr_title(next, released);
+    let listed = gh(root, &["pr", "list", "--repo", slug, "--head", branch, "--base", base, "--state", "open", "--json", "number"])
+        .context("list the bump pull request")?;
+    if let Some(number) = apicommit::first_pr_number(&listed).context("list the bump pull request")? {
+        gh(
+            root,
+            &["pr", "edit", &number.to_string(), "--repo", slug, "--title", &title, "--body", &apicommit::pr_body(next, released, paths)],
+        )
+        .context("update the bump pull request")?;
+        return Ok(number);
+    }
+    let created = gh(
+        root,
+        &[
+            "pr",
+            "create",
+            "--repo",
+            slug,
+            "--head",
+            branch,
+            "--base",
+            base,
+            "--title",
+            &title,
+            "--body",
+            &apicommit::pr_body(next, released, paths),
+        ],
+    )
+    .context("open the bump pull request")?;
+    apicommit::pr_number_from_url(&created).context("open the bump pull request")
 }
 
 /// `changelog check`, `cut` and `section`. Problems with the fragments or the changelog go to stderr and exit 1.
@@ -536,6 +697,32 @@ fn repo_slug(root: &Path) -> anyhow::Result<String> {
 /// What `gh` prints, as UTF-8. It runs in `root`, so it reads the repository that checkout's remote names.
 fn gh(root: &Path, args: &[&str]) -> anyhow::Result<String> {
     let out = Command::new("gh").args(args).current_dir(root).output().context("start gh: is gh installed and on PATH?")?;
+    gh_checked(out, args)
+}
+
+/// What `gh` prints when `body` is fed to its stdin (`gh api --input -`): the request bodies `apicommit` builds.
+fn gh_input(root: &Path, args: &[&str], body: &str) -> anyhow::Result<String> {
+    let mut child = Command::new("gh")
+        .args(args)
+        .current_dir(root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("start gh: is gh installed and on PATH?")?;
+    let mut stdin = child.stdin.take().context("gh's stdin")?;
+    stdin.write_all(body.as_bytes()).context("write to gh")?;
+    drop(stdin);
+    gh_checked(child.wait_with_output().context("run gh")?, args)
+}
+
+/// Whether `gh` succeeds — the branch read that decides create against move. A `gh` that can't start is also not
+/// success; the write that follows names it.
+fn gh_succeeds(root: &Path, args: &[&str]) -> bool {
+    matches!(Command::new("gh").args(args).current_dir(root).output(), Ok(out) if out.status.success())
+}
+
+fn gh_checked(out: std::process::Output, args: &[&str]) -> anyhow::Result<String> {
     if !out.status.success() {
         bail!("gh {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }

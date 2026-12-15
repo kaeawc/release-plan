@@ -11,7 +11,8 @@
 //! pull request only moves versions.
 //!
 //! [`fragments`] checks the changelog fragments in `changelog.d/` and folds them into `CHANGELOG.md` at a release.
-//! With the `cli` feature, `gather` reads the facts `lock` and `pick` take out of the GitHub API's answers.
+//! With the `cli` feature, `gather` reads the facts `lock` and `pick` take out of the GitHub API's answers, and
+//! `apicommit` builds the commit and pull request `bump --open-pr` makes through that API.
 //!
 //! Manifests, changelogs and tags can come from strangers. The work grows in proportion to their length, so limit that for
 //! a changelog; [`manifest`] has limits of its own. A reason or an error can repeat a tag or a path from the event.
@@ -37,6 +38,8 @@
 #![warn(missing_docs)]
 #![warn(clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
+#[cfg(feature = "cli")]
+pub mod apicommit;
 pub mod bump;
 mod changelog;
 mod decide;
