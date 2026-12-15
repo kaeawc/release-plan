@@ -203,6 +203,20 @@ skipped.
 edited only on its own `version = "…"` line; what can't be written so, or would be more than a bump by `scope`'s rules,
 is an error, and then nothing is written.
 
+With `--open-pr` it also makes the commit and pull request, through the git data API with `gh`:
+
+```bash
+release-plan bump --released 0.4.0 --open-pr [--branch release-bump] [--base main] [--include binary.json]
+```
+
+The commit's tree is the bump's files (and any `--include`d file) that differ from `HEAD`, on `HEAD`'s tree; the
+branch is created at it or moved to it forcefully, as a rerun on a new `main` tip supersedes the old bump; and the
+pull request against `--base` is opened, or edited if one is already open on that branch. It prints `pr=<number>`
+after `version=` and `changed=` (the committed files), or `pr=none` when nothing differs from `HEAD`. Any other
+change in the working tree is refused before anything is sent — commit or stash it first — and an `--include` that
+doesn't differ from `HEAD` is an error rather than quietly skipped. Taking or deleting the release lock stays the
+workflow's, as with `gather`.
+
 ### scope
 
 ```bash
@@ -261,7 +275,7 @@ couldn't be read — never a guess at the fact. So is there being no `gh` on the
 | --- | --- |
 | 0 | Decided, or the versions agree; also `refuse`, `wait` and `only=false` |
 | 1 | `check`: the versions disagree; `changelog check` or `cut`: a fragment or the changelog is refused |
-| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read, no `CHANGELOG.md` for `changelog cut` or `section`, no `changelog.d/` for `changelog check`, a fact `gather` reads from the API that can't be read or isn't right |
+| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read, no `CHANGELOG.md` for `changelog cut` or `section`, no `changelog.d/` for `changelog check`, a fact `gather` reads from the API that can't be read or isn't right, a bump pull request `bump --open-pr` can't commit or open |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge

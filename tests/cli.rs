@@ -715,15 +715,32 @@ fn fake_gh(root: &Path) -> PathBuf {
     let bin = root.join("fakebin");
     std::fs::create_dir_all(&bin).expect("mkdir");
     std::fs::create_dir_all(root.join("fake-gh")).expect("mkdir");
+    // The fixtures live in the repo but aren't its changes: `bump --open-pr` judges the working tree's diff.
+    let exclude = root.join(".git/info/exclude");
+    if exclude.parent().is_some_and(Path::is_dir) {
+        std::fs::write(&exclude, "fakebin/\nfake-gh/\n").expect("write git exclude");
+    }
     let script = "#!/bin/sh\n\
         here=$(dirname \"$0\")\n\
         fx=\"$here/../fake-gh\"\n\
+        printf '%s\\n' \"$*\" >> \"$fx/calls.log\"\n\
         show() { if [ -f \"$fx/$1\" ]; then cat \"$fx/$1\"; else echo \"fake gh: no fixture $1\" >&2; exit 1; fi; }\n\
         case \"$*\" in\n\
+        *\"--input -\"*) ep=$(printf %s \"$*\" | sed -n 's/.*\\(repos\\/[^ ]*\\).*/\\1/p'); cat > \"$fx/body-$(printf %s \"$ep\" | tr '/' '_').json\" ;;\n\
+        esac\n\
+        case \"$*\" in\n\
+        *--method*POST*git/trees*) show tree.json ;;\n\
+        *--method*PATCH*git/refs*) echo '{}' ;;\n\
+        *--method*POST*git/refs*) show ref-created.json ;;\n\
+        *--method*POST*git/commits*) show commit-create.json ;;\n\
+        *\"pr list\"*) if [ -f \"$fx/prlist.json\" ]; then cat \"$fx/prlist.json\"; else echo '[]'; fi ;;\n\
+        *\"pr edit\"*) printf '%s' \"$*\" > \"$fx/pr-edit.txt\" ;;\n\
+        *\"pr create\"*) printf '%s' \"$*\" > \"$fx/pr-create.txt\"; show prcreate.txt ;;\n\
         *actions/workflows/ci.yml/runs*) sha=$(printf %s \"$*\" | sed -n 's/.*head_sha=\\([0-9a-f]*\\).*/\\1/p'); show \"verdict-$sha.json\" ;;\n\
         *actions/runs/*) show run.json ;;\n\
         *contents/Cargo.toml*) show cargo.toml ;;\n\
         *git/tags/*) show tagobj.json ;;\n\
+        *git/ref/heads/*) show ref.json ;;\n\
         *git/commits/*) show commit.json ;;\n\
         *matching-refs/heads/release-in-progress*) show refs-lock.json ;;\n\
         *matching-refs/tags/v1.0.0*) show refs-tag.json ;;\n\
@@ -877,6 +894,118 @@ fn gather_pick_lists_the_verdicts_pick_decides_from() {
     assert_eq!(code, Some(0));
     assert_eq!(out.lines().count(), 3, "two commits and the highest line, on stdout together: {out}");
     assert!(out.ends_with("highest=none\n"), "{out}");
+}
+
+/// The fixtures and PATH for `bump --open-pr` against a fake `gh`: a tree and a commit are created, the branch is
+/// not there yet, and no pull request is open.
+#[cfg(unix)]
+fn bump_pr_fixtures(root: &Path) -> PathBuf {
+    let bin = fake_gh(root);
+    let fx = root.join("fake-gh");
+    let (tree, commit) = ("e".repeat(40), "f".repeat(40));
+    for (name, text) in [
+        ("tree.json", format!(r#"{{"sha":"{tree}"}}"#)),
+        ("commit-create.json", format!(r#"{{"sha":"{commit}"}}"#)),
+        ("ref-created.json", format!(r#"{{"ref":"refs/heads/release-bump","object":{{"sha":"{commit}","type":"commit"}}}}"#)),
+        ("prcreate.txt", "https://github.com/example/repo/pull/77\n".to_owned()),
+    ] {
+        std::fs::write(fx.join(name), text).expect("write fixture");
+    }
+    PathBuf::from(format!("{}:/usr/bin:/bin", bin.display()))
+}
+
+#[cfg(unix)]
+#[test]
+fn bump_open_pr_makes_the_commit_and_pull_request_through_the_api() {
+    let root = tool("bump-open-pr", "0.4.0", "0.3.0");
+    git(&root, &["remote", "add", "origin", "https://github.com/example/repo.git"]);
+    let path = bump_pr_fixtures(&root);
+    let fx = root.join("fake-gh");
+    let run = |args: &[&str]| release_plan_with_path(&root, args, &path, &[]);
+    let body =
+        |endpoint: &str| std::fs::read_to_string(fx.join(format!("body-repos_example_repo_{endpoint}.json"))).expect("read request body");
+
+    // First run: the tree and commit are made, the branch created, the pull request opened.
+    let (code, out, err) = run(&["bump", "--released", "0.4.0", "--open-pr"]);
+    assert_eq!((code, out.as_str()), (Some(0), "version=0.4.1\nchanged=Cargo.toml Cargo.lock README.md\npr=77\n"), "{err}");
+    let tree = body("git_trees");
+    assert!(tree.contains("\"base_tree\"") && tree.contains("\"path\":\"Cargo.toml\"") && tree.contains("0.4.1"), "{tree}");
+    let commit = body("git_commits");
+    assert!(commit.contains("Bump to 0.4.1 after v0.4.0") && commit.contains(&head(&root, "HEAD")), "{commit}");
+    let created = body("git_refs");
+    assert!(created.contains("refs/heads/release-bump"), "{created}");
+    let calls = std::fs::read_to_string(fx.join("calls.log")).expect("read calls");
+    assert!(
+        calls.contains("pr create") && calls.contains("--head release-bump") && calls.contains("Bump to 0.4.1 after v0.4.0"),
+        "{calls}"
+    );
+
+    // A rerun after a half-done run: the branch is there and the pull request is open, so both are moved/edited,
+    // and the files still differing from HEAD are the commit's even though this run wrote none of them.
+    std::fs::write(fx.join("ref.json"), format!(r#"{{"ref":"refs/heads/release-bump","object":{{"sha":"{}"}}}}"#, "f".repeat(40)))
+        .expect("write ref");
+    std::fs::write(fx.join("prlist.json"), "[{\"number\":77}]\n").expect("write pr list");
+    std::fs::write(fx.join("calls.log"), "").expect("clear calls");
+    let (code, out, err) = run(&["bump", "--released", "0.4.0", "--open-pr"]);
+    assert_eq!((code, out.as_str()), (Some(0), "version=0.4.1\nchanged=Cargo.toml Cargo.lock README.md\npr=77\n"), "{err}");
+    let moved = body("git_refs_heads_release-bump");
+    assert!(moved.contains("\"force\":true"), "{moved}");
+    let calls = std::fs::read_to_string(fx.join("calls.log")).expect("read calls");
+    assert!(calls.contains("pr edit 77") && !calls.contains("pr create"), "{calls}");
+    assert!(std::fs::read_to_string(fx.join("pr-edit.txt")).expect("read edit").contains("Bump to 0.4.1 after v0.4.0"));
+
+    // And with the branch gone again behind an open pull request, the rerun creates the branch and edits the pull
+    // request rather than opening a second one.
+    std::fs::remove_file(fx.join("ref.json")).expect("rm ref");
+    std::fs::write(fx.join("calls.log"), "").expect("clear calls");
+    let (code, _, err) = run(&["bump", "--released", "0.4.0", "--open-pr"]);
+    assert_eq!(code, Some(0), "{err}");
+    let calls = std::fs::read_to_string(fx.join("calls.log")).expect("read calls");
+    assert!(calls.contains("POST") && calls.contains("pr edit 77") && !calls.contains("pr create"), "{calls}");
+
+    // Nothing left differing from HEAD: no pull request, and no API is called.
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "bump"]);
+    std::fs::write(fx.join("calls.log"), "").expect("clear calls");
+    assert_eq!(run(&["bump", "--released", "0.4.0", "--open-pr"]), (Some(0), "version=0.4.1\nchanged=\npr=none\n".into(), String::new()));
+    assert_eq!(std::fs::read_to_string(fx.join("calls.log")).expect("read calls"), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn bump_open_pr_refuses_other_changes_and_commits_the_included_ones() {
+    let root = tool("bump-open-pr-dirty", "0.4.0", "0.3.0");
+    git(&root, &["remote", "add", "origin", "https://github.com/example/repo.git"]);
+    let path = bump_pr_fixtures(&root);
+    let fx = root.join("fake-gh");
+    let run = |args: &[&str]| release_plan_with_path(&root, args, &path, &[]);
+
+    // Another change in the tree is refused before any API call, and nothing is printed.
+    std::fs::write(root.join("src/main.rs"), "fn main() { evil() }\n").expect("write");
+    let (code, out, err) = run(&["bump", "--released", "0.4.0", "--open-pr"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("src/main.rs") && err.contains("bump --open-pr commits only"), "{err}");
+    assert!(!fx.join("body-repos_example_repo_git_trees.json").exists(), "no tree was made");
+
+    // binary.json, changed to the released tag's copy as the workflow changes it, needs `--include` to ride along.
+    git(&root, &["checkout", "--", "Cargo.toml", "Cargo.lock", "README.md", "src/main.rs"]);
+    std::fs::write(root.join("binary.json"), "{\"v\":\"0.4.0\"}\n").expect("write binary.json");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "binary"]);
+    std::fs::write(root.join("binary.json"), "{\"v\":\"0.4.1\"}\n").expect("write binary.json");
+    let (code, _, err) = run(&["bump", "--released", "0.4.0", "--open-pr"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("binary.json"), "{err}");
+    let (code, out, err) = run(&["bump", "--released", "0.4.0", "--open-pr", "--include", "binary.json"]);
+    assert_eq!((code, out.as_str()), (Some(0), "version=0.4.1\nchanged=Cargo.toml Cargo.lock README.md binary.json\npr=77\n"), "{err}");
+    let tree = std::fs::read_to_string(fx.join("body-repos_example_repo_git_trees.json")).expect("read tree body");
+    assert!(tree.contains("\"path\":\"binary.json\"") && tree.contains("0.4.1"), "{tree}");
+
+    // An --include that doesn't differ from HEAD is refused rather than quietly skipped.
+    git(&root, &["checkout", "--", "binary.json"]);
+    let (code, out, err) = run(&["bump", "--released", "0.4.0", "--open-pr", "--include", "binary.json"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("doesn't differ from HEAD"), "{err}");
 }
 
 #[cfg(unix)]

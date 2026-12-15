@@ -13,6 +13,8 @@ Decides what a push, tag or pull request would release, before anything builds.
   text. `src/model.rs` drives `lock` and `pick` through random sequences against the invariants (tests only).
 - `src/gather.rs` (only with the `cli` feature): the GitHub API's answers `gather` reads, as the facts `lock` and
   `pick` take. No I/O; `main.rs` runs `gh` and `git` and hands the text over.
+- `src/apicommit.rs` (only with the `cli` feature): the git-data-API tree, commit and ref bodies and the bump pull
+  request's words that `bump --open-pr` sends. No I/O, as `gather`.
 - `src/main.rs`: the commands, a user of the library, and all that clap and anyhow are for. Gathers the facts from git.
 
 A wrong release can't be fixed forward. If a fact is missing, exit 2 and say which; never guess. Every rule in
