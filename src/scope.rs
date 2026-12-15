@@ -47,13 +47,13 @@ pub struct Change {
     pub new: String,
 }
 
-/// A virtual workspace, recognised from its `Cargo.toml` change: the names its own crates may be pinned by.
+/// A virtual workspace, recognized from its `Cargo.toml` change: the names its own crates may be pinned by.
 struct Workspace {
     names: Vec<String>,
 }
 
 /// `None` if `changes` only move versions, else the first reason they don't. `name` is the package's: without it, a
-/// change to `Cargo.lock` or `README.md` is a bump only in a virtual workspace (recognised from the `Cargo.toml`
+/// change to `Cargo.lock` or `README.md` is a bump only in a virtual workspace (recognized from the `Cargo.toml`
 /// change), whose own crates move together. `binary_json` is the text `binary.json` may be added or changed to, such
 /// as the release tag's copy: without it, a change to `binary.json` is not a bump.
 pub fn why_not(changes: &[Change], name: Option<&str>, binary_json: Option<&str>) -> Option<String> {
@@ -685,7 +685,7 @@ mod tests {
         );
         let mut no_manifest = bump.clone();
         no_manifest.remove(0);
-        assert!(why_not(&no_manifest, None, None).is_some(), "without the manifest change a virtual workspace isn't recognised");
+        assert!(why_not(&no_manifest, None, None).is_some(), "without the manifest change a virtual workspace isn't recognized");
         // Both sides in [package] form (single package with pins) still work through the named path.
         let single = "[package]\nname = \"pgtool\"\nversion = \"0.2.0\"\n[workspace.dependencies]\npgtool = { path = \".\", version = \"=0.2.0\" }\n";
         let single_new = single.replace("0.2.0", "0.2.1");
