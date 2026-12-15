@@ -87,6 +87,112 @@ pub fn section(changelog: &str, version: &str) -> String {
     out
 }
 
+/// Whether a path counts as the changelog entry a change needs: `CHANGELOG.md` itself, or a fragment under
+/// `changelog.d/`, the directory's `README.md` not a fragment. Whether it is there is the caller's to say.
+#[expect(clippy::case_sensitive_file_extension_comparisons, reason = "a fragment's name ends in lowercase .md, or check refuses it")]
+pub fn counts_as_entry(path: &str) -> bool {
+    path == "CHANGELOG.md" || (path.starts_with("changelog.d/") && path.ends_with(".md") && path != "changelog.d/README.md")
+}
+
+/// The answer `need` gives. Displayed for people, `why` is the whole message: one line when satisfied, the shipped
+/// paths and what to add when not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Need {
+    /// Whether the change says what changed for users, or changes no shipped code.
+    pub satisfied: bool,
+    /// Why, as the workflow's check printed it.
+    pub why: String,
+}
+
+/// Does a pull request that changes shipped code say what changed for users? Satisfied when it changes no shipped
+/// code, adds a fragment (present in `present`, so one deleted or moved away doesn't count) or touches
+/// `CHANGELOG.md`, carries the `no-changelog` label, is Dependabot's, or its body has a `No changelog: <reason>`
+/// line. Asking here, while the author has the context, beats reconstructing entries from titles at release time.
+///
+/// `shipped` is the prefixes of code a user runs (`crates/`, `apps/`, …) and `not_shipped` the `*` globs that win
+/// over them (tests, benches, a testkit crate) — each repository's path list as data, where `fragment.sh` forked it
+/// per repository. A `*` matches any run of characters, `/` included, as in shell `case`.
+pub fn need(
+    changed: &[&str],
+    present: &[&str],
+    shipped: &[&str],
+    not_shipped: &[&str],
+    labels: &[&str],
+    author: Option<&str>,
+    body: &str,
+) -> Need {
+    let answer = |satisfied, why: String| Need { satisfied, why };
+    let shipped: Vec<&str> = changed.iter().copied().filter(|p| is_shipped(p, shipped, not_shipped)).collect();
+    if shipped.is_empty() {
+        return answer(true, "changelog: no shipped code changed".into());
+    }
+    if changed.iter().any(|p| counts_as_entry(p) && present.contains(p)) {
+        return answer(true, "changelog: fragment present".into());
+    }
+    if labels.contains(&"no-changelog") {
+        return answer(true, "changelog: labeled no-changelog".into());
+    }
+    if author == Some("dependabot[bot]") {
+        return answer(true, "changelog: Dependabot bump".into());
+    }
+    if body_has_no_changelog(body) {
+        return answer(true, "changelog: the PR body says why there is no entry".into());
+    }
+    let mut why = format!(
+        "changelog: this PR changes shipped code but adds no changelog.d/ fragment:\n{}\n",
+        shipped[..shipped.len().min(5)].iter().map(|p| format!("  {p}")).collect::<Vec<_>>().join("\n")
+    );
+    if shipped.len() > 5 {
+        why.push_str(&format!("  ... and {} more\n", shipped.len() - 5));
+    }
+    why.push_str(&format!(
+        "Add changelog.d/<slug>.<{}>.md with '- ' bullets,\nor, if users can't notice the change, label the PR \
+         no-changelog or add a body line\n'No changelog: <reason>'.",
+        KINDS.join("|")
+    ));
+    answer(false, why)
+}
+
+/// Shipped code a user runs: under a shipped prefix, and under no not-shipped glob (those win, as the shell's
+/// first `case` arm did).
+fn is_shipped(path: &str, shipped: &[&str], not_shipped: &[&str]) -> bool {
+    !not_shipped.iter().any(|g| glob(g, path)) && shipped.iter().any(|prefix| path.starts_with(prefix))
+}
+
+/// A body line `No changelog: <reason>`, as the check read it: case-insensitive, anchored at the line's start,
+/// carriage returns gone, and a reason that is more than spaces.
+fn body_has_no_changelog(body: &str) -> bool {
+    body.replace('\r', "")
+        .lines()
+        .any(|line| line.to_lowercase().strip_prefix("no changelog:").is_some_and(|rest| !rest.trim_start_matches(' ').is_empty()))
+}
+
+/// Whether `text` matches `pattern`, whose only wildcard is `*` (any run, `/` included), as shell `case` matched
+/// the path lists: `*/tests/*` a tests directory anywhere below the top.
+fn glob(pattern: &str, text: &str) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (pattern, text) = (pattern.as_bytes(), text.as_bytes());
+    let (mut star, mut retry) = (usize::MAX, 0usize);
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == text[t] {
+            (p, t) = (p + 1, t + 1);
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            (star, retry) = (p, t);
+            p += 1;
+        } else if star != usize::MAX {
+            (p, t) = (star + 1, retry + 1);
+            retry += 1;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
 /// The changelog with a new `## [<version>] - <date>` section under `## [Unreleased]`: Unreleased's own entries, then
 /// the fragments', by kind, each kind's in file-name order. Unreleased is left empty. The caller then deletes the
 /// fragments.
@@ -336,6 +442,125 @@ mod tests {
         assert_eq!(section(text, "0.9"), "", "only the exact version");
         assert_eq!(section("", "1.0.0"), "");
         assert_eq!(section("## [1.0.0] - 2026-12-14\r\n\r\n- a\r\n", "1.0.0"), "- a\n");
+    }
+
+    #[test]
+    fn need_is_only_asked_of_shipped_code_and_the_not_shipped_globs_win() {
+        let (shipped, not) = (["crates/", "apps/"], ["*/tests/*", "*/benches/*", "crates/tot-testkit/*"]);
+        let asked = |changed: &[&str]| need(changed, &[], &shipped, &not, &[], None, "");
+        assert!(!asked(&["crates/tot/src/lib.rs"]).satisfied);
+        assert!(!asked(&["apps/cli/main.rs"]).satisfied);
+        for quiet in [
+            &["crates/tot/tests/e2e.rs"][..],
+            &["crates/tot/benches/b.rs"][..],
+            &["crates/tot-testkit/src/lib.rs"][..],
+            &["tests/e2e.rs"][..],
+            &["docs/guide.md"][..],
+            &["scripts/ci/fragment.sh"][..],
+            &[][..],
+        ] {
+            assert_eq!(asked(quiet).why, "changelog: no shipped code changed", "{quiet:?}");
+        }
+        // The testkit is under crates/ too: the exclusion, not the prefix, decides it.
+        assert!(!need(&["crates/tot-testkit/x.rs"], &[], &shipped, &not[..2], &[], None, "").satisfied);
+    }
+
+    #[test]
+    fn a_present_entry_a_label_dependabot_or_the_body_satisfies_it_in_that_order() {
+        let (shipped, not) = (["crates/"], ["*/tests/*"]);
+        let changed = ["crates/tot/src/lib.rs"];
+        let ask = |present: &[&str], labels: &[&str], author: Option<&str>, body: &str| {
+            need(&changed, present, &shipped, &not, labels, author, body)
+        };
+        let with_fragment = ["crates/tot/src/lib.rs", "changelog.d/x.added.md"];
+        assert_eq!(need(&with_fragment, &["changelog.d/x.added.md"], &shipped, &not, &[], None, "").why, "changelog: fragment present");
+        assert_eq!(ask(&[], &["no-changelog"], None, "").why, "changelog: labeled no-changelog");
+        assert_eq!(ask(&[], &[], Some("dependabot[bot]"), "").why, "changelog: Dependabot bump");
+        assert_eq!(ask(&[], &[], Some("someone"), "No changelog: docs only").why, "changelog: the PR body says why there is no entry");
+        // A fragment the pull request deleted or moved away doesn't count: it isn't present.
+        let moved = ["crates/tot/src/lib.rs", "changelog.d/x.added.md"];
+        assert!(!need(&moved, &[], &shipped, &not, &[], None, "").satisfied);
+        assert!(need(&moved, &["changelog.d/x.added.md"], &shipped, &not, &[], None, "").satisfied);
+        // CHANGELOG.md counts where a release PR lands, the directory's README doesn't.
+        let with_changelog = ["crates/tot/src/lib.rs", "CHANGELOG.md"];
+        assert_eq!(need(&with_changelog, &["CHANGELOG.md"], &shipped, &not, &[], None, "").why, "changelog: fragment present");
+        let readme = ["crates/tot/src/lib.rs", "changelog.d/README.md"];
+        assert!(!need(&readme, &["changelog.d/README.md"], &shipped, &not, &[], None, "").satisfied);
+        // Precedence: nothing shipped asks nothing, whatever else is true.
+        assert_eq!(
+            need(
+                &["docs/x.md"],
+                &["changelog.d/x.added.md"],
+                &shipped,
+                &not,
+                &["no-changelog"],
+                Some("dependabot[bot]"),
+                "No changelog: x"
+            )
+            .why,
+            "changelog: no shipped code changed"
+        );
+        // Only Dependabot's own login is exempt.
+        assert!(!ask(&[], &[], Some("dependabot"), "").satisfied);
+        assert!(!ask(&[], &["no-changelog-needed"], None, "").satisfied);
+    }
+
+    #[test]
+    fn the_body_line_must_start_a_line_and_give_a_reason() {
+        let satisfied = |body: &str| need(&["src/lib.rs"], &[], &["src/"], &[], &[], None, body).satisfied;
+        for yes in [
+            "No changelog: internal only",
+            "no changelog: x",
+            "NO CHANGELOG:\tx",
+            "line one\nNo changelog: why\r\nmore",
+            "No changelog:  spaced",
+        ] {
+            assert!(satisfied(yes), "{yes:?}");
+        }
+        for no in ["", "No changelog:", "No changelog:   ", "see: No changelog: x", " No changelog: x", "No changelogs: x"] {
+            assert!(!satisfied(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn an_unsatisfied_need_lists_the_first_five_shipped_paths_and_how_to_say_it() {
+        let changed: Vec<String> = (0..7).map(|i| format!("crates/tot/src/f{i}.rs")).collect();
+        let changed: Vec<&str> = changed.iter().map(String::as_str).collect();
+        let got = need(&changed, &[], &["crates/"], &[], &[], None, "");
+        assert!(!got.satisfied);
+        let mut want = String::from("changelog: this PR changes shipped code but adds no changelog.d/ fragment:\n");
+        for i in 0..5 {
+            want.push_str(&format!("  crates/tot/src/f{i}.rs\n"));
+        }
+        want.push_str("  ... and 2 more\n");
+        want.push_str("Add changelog.d/<slug>.<added|changed|deprecated|removed|fixed|security>.md with '- ' bullets,\n");
+        want.push_str("or, if users can't notice the change, label the PR no-changelog or add a body line\n'No changelog: <reason>'.");
+        assert_eq!(got.why, want);
+        // Five exactly: no "more" line.
+        let got = need(&changed[..5], &[], &["crates/"], &[], &[], None, "");
+        assert!(got.why.contains("f4.rs") && !got.why.contains("more"), "{}", got.why);
+    }
+
+    #[test]
+    fn a_glob_star_matches_any_run_slashes_included() {
+        for (pattern, text, want) in [
+            ("*/tests/*", "crates/tot/tests/e2e.rs", true),
+            ("*/tests/*", "a/b/c/tests/d/e.rs", true),
+            ("*/tests/*", "tests/e2e.rs", false),
+            ("*/tests/*", "crates/tot/src/e2e.rs", false),
+            ("crates/tot-testkit/*", "crates/tot-testkit/src/lib.rs", true),
+            ("crates/tot-testkit/*", "crates/tot/src/lib.rs", false),
+            ("*", "anything/at/all", true),
+            ("src/*.rs", "src/a/b.rs", true),
+            ("src/*.rs", "src/lib.rs", true),
+            ("src/*.rs", "other/lib.rs", false),
+            ("a*b*c", "a/x/b/y/c", true),
+            ("a*b*c", "a/x/c/y/b", false),
+            ("plain", "plain", true),
+            ("plain", "plai", false),
+        ] {
+            assert_eq!(glob(pattern, text), want, "{pattern:?} vs {text:?}");
+        }
     }
 
     /// Random text and fragments, against a model written from the parts rather than parsed back from the text.

@@ -198,6 +198,29 @@ enum ChangelogCmd {
     },
     /// Print a version's entries, `Unreleased` too, without its heading: nothing if it has none.
     Section { version: String },
+    /// Does a pull request that changes shipped code say what changed for users? The changed paths come from stdin
+    /// (or `--changed`), one a line, as `fragment.sh` read them.
+    Need {
+        /// Code a user runs, by path prefix, such as `crates/`. Repeatable; with none, `crates/`, `apps/` and `src/`.
+        #[arg(long = "shipped", value_name = "PREFIX")]
+        shipped: Vec<String>,
+        /// Paths that never need an entry, by `*` glob, such as `*/tests/*`. Repeatable, on top of `*/tests/*` and
+        /// `*/benches/*`, and they win over `--shipped`.
+        #[arg(long = "not-shipped", value_name = "GLOB")]
+        not_shipped: Vec<String>,
+        /// The pull request's labels, comma-separated as the workflow joins them.
+        #[arg(long = "labels", value_name = "LIST")]
+        labels: Option<String>,
+        /// The pull request author's login.
+        #[arg(long)]
+        author: Option<String>,
+        /// The pull request body.
+        #[arg(long)]
+        body: Option<String>,
+        /// The changed paths, one a line, in this file (`-` is stdin). Without it they come from stdin.
+        #[arg(long = "changed", value_name = "PATH")]
+        changed: Option<PathBuf>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -540,6 +563,38 @@ fn changelog(root: &Path, action: ChangelogCmd) -> anyhow::Result<ExitCode> {
             print!("{}", fragments::section(&read(&root.join("CHANGELOG.md"))?, &version));
             Ok(ExitCode::SUCCESS)
         }
+        ChangelogCmd::Need { shipped, not_shipped, labels, author, body, changed } => {
+            let text = match &changed {
+                Some(path) if path.as_os_str() == "-" => stdin_text()?,
+                Some(path) => read(&root.join(path))?,
+                None => stdin_text()?,
+            };
+            let changed: Vec<String> = text.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+            // A fragment the pull request deleted or moved away isn't there, and doesn't count.
+            let present: Vec<&str> =
+                changed.iter().map(String::as_str).filter(|p| fragments::counts_as_entry(p) && root.join(p).exists()).collect();
+            let shipped: Vec<&str> =
+                if shipped.is_empty() { vec!["crates/", "apps/", "src/"] } else { shipped.iter().map(String::as_str).collect() };
+            let mut globs: Vec<&str> = vec!["*/tests/*", "*/benches/*"];
+            globs.extend(not_shipped.iter().map(String::as_str));
+            let labels: Vec<&str> = labels.as_deref().map_or_else(Vec::new, |list| list.split(',').collect());
+            let answer = fragments::need(
+                &changed.iter().map(String::as_str).collect::<Vec<_>>(),
+                &present,
+                &shipped,
+                &globs,
+                &labels,
+                author.as_deref(),
+                body.as_deref().unwrap_or_default(),
+            );
+            if answer.satisfied {
+                println!("{}", answer.why);
+                Ok(ExitCode::SUCCESS)
+            } else {
+                eprintln!("{}", answer.why);
+                Ok(ExitCode::from(1))
+            }
+        }
     }
 }
 
@@ -727,6 +782,12 @@ fn gh_checked(out: std::process::Output, args: &[&str]) -> anyhow::Result<String
         bail!("gh {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
     String::from_utf8(out.stdout).with_context(|| format!("gh {}: not UTF-8", args.join(" ")))
+}
+
+fn stdin_text() -> anyhow::Result<String> {
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text).context("read stdin")?;
+    Ok(text)
 }
 
 fn read_if_there(path: &Path) -> anyhow::Result<Option<String>> {
