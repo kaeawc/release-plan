@@ -39,3 +39,15 @@ fn a_manifest_is_read_from_text() -> Outcome {
     assert_eq!(manifest::version("").unwrap_err().to_string(), "no version in [workspace.package] or [package]");
     Ok(())
 }
+
+#[test]
+fn license_is_one_choice_everywhere() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).expect(name);
+    assert!(read("Cargo.toml").contains("license = \"FSL-1.1-ALv2\""));
+    assert!(read("LICENSE-FSL.md").contains("Copyright 2026 Jason Pearson"));
+    assert!(read("README.md").contains("FSL-1.1-ALv2"));
+    for old in ["LICENSE-MIT", "LICENSE-APACHE", "LICENSE"] {
+        assert!(!root.join(old).exists(), "{old} must not exist");
+    }
+}
