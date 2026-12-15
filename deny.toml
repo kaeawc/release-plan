@@ -6,13 +6,23 @@ yanked = "deny"
 
 [licenses]
 # FSL-1.1-ALv2 is this repository's own license; the rest are for dependencies.
-allow = ["FSL-1.1-ALv2", "Apache-2.0", "MIT", "Unicode-3.0"]
+allow = [
+    "FSL-1.1-ALv2",
+    "Apache-2.0",
+    "BSD-3-Clause",         # subtle, for ring
+    "CDLA-Permissive-2.0",  # webpki-roots: Mozilla's certificates
+    "ISC",                  # ring, rustls-webpki
+    "MIT",
+    "Unicode-3.0",
+]
 unused-allowed-license = "allow"
 
 [bans]
 # One version of every crate. Skip one only for a duplicate we can't control, with a reason.
 multiple-versions = "deny"
 wildcards = "deny"
+# TLS stays on ring: aws-lc is a large C build.
+deny = ["aws-lc-rs", "aws-lc-sys"]
 
 [sources]
 unknown-registry = "deny"

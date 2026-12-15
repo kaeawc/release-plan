@@ -21,14 +21,19 @@ required-features = ["cli"]
 # The command needs `cli`; without it, what is left is the library.
 [features]
 default = ["cli"]
-cli = ["dep:anyhow", "dep:clap", "dep:serde_json"]
+cli = ["dep:anyhow", "dep:clap", "dep:ring", "dep:rustls", "dep:serde_json", "dep:ureq"]
 
 [dependencies]
 anyhow = { version = "1", optional = true }
 clap = { version = "4", optional = true, default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+ring = { version = "0.17", optional = true, default-features = false, features = ["alloc"] }
+# Only to give ureq the ring provider: ureq's own `rustls` feature brings aws-lc, a C build.
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 semver = "1"
 # The command's `gather` reads the GitHub API's JSON; the library's decisions need none.
 serde_json = { version = "1", optional = true, default-features = false, features = ["std"] }
+# The command's `publish` reads the crates.io index over HTTPS; std has no TLS.
+ureq = { version = "3.6", optional = true, default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 # toml's own lexer, to refuse what would end the process in its parser.
 toml_parser = { version = "1.1.7", default-features = false }

@@ -707,6 +707,166 @@ fn changelog_cut_folds_fragments_in_by_kind_and_deletes_them() {
     assert_eq!(run(&["changelog", "check"]).0, Some(2), "no changelog.d");
 }
 
+/// A fake `cargo` for `publish`: `metadata` prints the fixture, anything else is logged in `fake-cargo/calls.log`
+/// and succeeds, unless a `fail` fixture asks it not to. Returns the cargo script's path, for `$CARGO`.
+#[cfg(unix)]
+fn fake_cargo(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = root.join("fakecargo");
+    std::fs::create_dir_all(&bin).expect("mkdir");
+    std::fs::create_dir_all(root.join("fake-cargo")).expect("mkdir");
+    let exclude = root.join(".git/info/exclude");
+    if exclude.parent().is_some_and(Path::is_dir) {
+        std::fs::write(&exclude, "fakebin/\nfake-gh/\nfakecargo/\nfake-cargo/\nfake-index/\n").expect("write git exclude");
+    }
+    let script = "#!/bin/sh\n\
+        here=$(dirname \"$0\")\n\
+        fx=\"$here/../fake-cargo\"\n\
+        case \"$1\" in\n\
+        metadata) cat \"$fx/metadata.json\" ;;\n\
+        *) printf '%s\\n' \"$*\" >> \"$fx/calls.log\"; if [ -f \"$fx/fail\" ]; then echo \"fake cargo: failing as asked\" >&2; exit 101; fi ;;\n\
+        esac\n";
+    let cargo = bin.join("cargo");
+    std::fs::write(&cargo, script).expect("write fake cargo");
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).expect("chmod fake cargo");
+    cargo
+}
+
+/// The workspace `publish` tests decide from: alpha and zeta pending (alpha with an earlier release), gamma out.
+#[cfg(unix)]
+fn write_publish_metadata(root: &Path) {
+    let meta = r#"{"packages":[
+        {"id":"gamma-id","name":"gamma","version":"0.3.0","publish":["crates-io"]},
+        {"id":"alpha-id","name":"alpha","version":"0.2.0","publish":null},
+        {"id":"beta-id","name":"beta","version":"0.1.0","publish":[]},
+        {"id":"delta-id","name":"delta","version":"0.4.0","publish":["other"]},
+        {"id":"epsilon-id","name":"epsilon","version":"0.5.0"},
+        {"id":"zeta-id","name":"zeta","version":"0.6.0","publish":["crates-io"]}
+    ],"workspace_members":["alpha-id","beta-id","gamma-id","delta-id","zeta-id"]}"#;
+    std::fs::write(root.join("fake-cargo/metadata.json"), meta).expect("write metadata");
+}
+
+#[cfg(unix)]
+#[test]
+fn publish_lists_pending_packages_and_checks_semver() {
+    let root = repo("publish");
+    let cargo = fake_cargo(&root);
+    write_publish_metadata(&root);
+    let fx = root.join("fake-cargo");
+    let run =
+        |args: &[&str]| release_plan_with_path(&root, args, Path::new("/usr/bin:/bin"), &[("CARGO", cargo.to_str().expect("cargo path"))]);
+    let calls = || std::fs::read_to_string(fx.join("calls.log")).unwrap_or_default();
+    let clear = || std::fs::write(fx.join("calls.log"), "").expect("clear calls");
+
+    assert_eq!(run(&["publish", "list"]), (Some(0), "alpha 0.2.0\ngamma 0.3.0\nzeta 0.6.0\n".into(), String::new()));
+
+    // The local index directory: alpha has 0.1.0 there, gamma's 0.3.0 is out, zeta has no file at all.
+    let index = root.join("fake-index");
+    for (crate_path, vers) in [("al/ph/alpha", "0.1.0"), ("ga/mm/gamma", "0.3.0")] {
+        let file = index.join(crate_path);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&file, format!("{{\"name\":\"x\",\"vers\":\"{vers}\"}}\n")).expect("write index");
+    }
+    let pending_args = ["publish", "pending", "--index", index.to_str().expect("index path")];
+    let (code, out, err) = run(&pending_args);
+    assert_eq!((code, out.as_str()), (Some(0), "alpha 0.2.0\nzeta 0.6.0\n"), "{err}");
+    assert!(err.contains("gamma 0.3.0 is already on the index; skipping"), "{err}");
+
+    // A dirty tree stops packaging before cargo is asked; clean, it packages every publishable crate.
+    std::fs::write(root.join("dirty.txt"), "x").expect("write dirty");
+    clear();
+    let (code, _, err) = run(&["publish", "package", "--index", index.to_str().expect("index path")]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("uncommitted changes") && err.contains("dirty.txt"), "{err}");
+    assert_eq!(calls(), "");
+    std::fs::remove_file(root.join("dirty.txt")).expect("rm dirty");
+    assert_eq!(run(&["publish", "package", "--index", index.to_str().expect("index path")]).0, Some(0));
+    assert!(calls().contains("package --locked --allow-dirty -p alpha -p gamma -p zeta"), "{}", calls());
+
+    // Semver-checks only the pending crate with an earlier release, and a cargo failure is exit 2 in its name.
+    clear();
+    assert_eq!(run(&["publish", "semver", "--index", index.to_str().expect("index path")]).0, Some(0));
+    assert!(calls().contains("semver-checks check-release -p alpha") && !calls().contains("zeta"), "{}", calls());
+    std::fs::write(fx.join("fail"), "").expect("write fail");
+    let (code, _, err) = run(&["publish", "semver", "--index", index.to_str().expect("index path")]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("cargo semver-checks for alpha"), "{err}");
+    std::fs::remove_file(fx.join("fail")).expect("rm fail");
+
+    // With nothing publishable every command is the no-op the workflow runs unconditionally.
+    let none = repo("publish-none");
+    let cargo = fake_cargo(&none);
+    std::fs::write(none.join("fake-cargo/metadata.json"), r#"{"packages":[],"workspace_members":[]}"#).expect("write metadata");
+    let run_none =
+        |args: &[&str]| release_plan_with_path(&none, args, Path::new("/usr/bin:/bin"), &[("CARGO", cargo.to_str().expect("cargo path"))]);
+    assert_eq!(run_none(&["publish", "list"]), (Some(0), String::new(), String::new()));
+    assert_eq!(run_none(&["publish", "pending"]).1, "");
+    assert_eq!(run_none(&["publish", "package"]).1, "no publishable crates; nothing to package\n");
+    assert_eq!(run_none(&["publish", "semver"]).1, "no pending crate has an earlier release; nothing to check\n");
+}
+
+/// A tiny HTTP server for `publish`'s index reads: answers each of `conns` connections from `routes` by matching
+/// the crate name in the request path, then ends. Returns its port and the server thread.
+#[cfg(unix)]
+fn serve_index(routes: Vec<(String, u16, String)>, conns: usize) -> (u16, std::thread::JoinHandle<()>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let handle = std::thread::spawn(move || {
+        for _ in 0..conns {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !String::from_utf8_lossy(&buf).contains("\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let request = String::from_utf8_lossy(&buf).into_owned();
+            let (code, body) = routes
+                .iter()
+                .find(|(name, _, _)| request.contains(&format!("/{name}")))
+                .map_or((404, String::new()), |(_, code, body)| (*code, body.clone()));
+            let reason = if code == 200 { "OK" } else { "Nope" };
+            let _ = write!(stream, "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (port, handle)
+}
+
+#[cfg(unix)]
+#[test]
+fn publish_pending_reads_the_index_over_http_and_stops_on_an_error() {
+    let root = repo("publish-http");
+    let cargo = fake_cargo(&root);
+    write_publish_metadata(&root);
+    let run =
+        |args: &[&str]| release_plan_with_path(&root, args, Path::new("/usr/bin:/bin"), &[("CARGO", cargo.to_str().expect("cargo path"))]);
+
+    let line = |name: &str, vers: &str| format!("{{\"name\":\"{name}\",\"vers\":\"{vers}\"}}\n");
+    let (port, server) = serve_index(
+        vec![
+            ("alpha".into(), 200, line("alpha", "0.1.0")),
+            ("gamma".into(), 200, line("gamma", "0.3.0")),
+            ("zeta".into(), 200, line("zeta", "0.5.0")),
+        ],
+        3,
+    );
+    let (code, out, err) = run(&["publish", "pending", "--index", &format!("http://127.0.0.1:{port}")]);
+    assert_eq!((code, out.as_str()), (Some(0), "alpha 0.2.0\nzeta 0.6.0\n"), "{err}");
+    assert!(err.contains("gamma 0.3.0 is already on the index; skipping"), "{err}");
+    server.join().expect("server");
+
+    // A 500 is not "unpublished": three tries, then exit 2 naming the lookup.
+    let (port, server) = serve_index(vec![("alpha".into(), 500, "boom".into())], 3);
+    let (code, out, err) = run(&["publish", "pending", "--index", &format!("http://127.0.0.1:{port}")]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("index lookup for alpha returned HTTP 500"), "{err}");
+    server.join().expect("server");
+}
+
 /// A fake `gh` for `gather`: prints the fixture named for the endpoint it was asked for, from `fake-gh/` beside its
 /// bin directory, and fails when there is none. Returns the bin directory to put first on `PATH`.
 #[cfg(unix)]
@@ -718,7 +878,7 @@ fn fake_gh(root: &Path) -> PathBuf {
     // The fixtures live in the repo but aren't its changes: `bump --open-pr` judges the working tree's diff.
     let exclude = root.join(".git/info/exclude");
     if exclude.parent().is_some_and(Path::is_dir) {
-        std::fs::write(&exclude, "fakebin/\nfake-gh/\n").expect("write git exclude");
+        std::fs::write(&exclude, "fakebin/\nfake-gh/\nfakecargo/\nfake-cargo/\nfake-index/\n").expect("write git exclude");
     }
     let script = "#!/bin/sh\n\
         here=$(dirname \"$0\")\n\
@@ -1105,8 +1265,9 @@ fn the_commands_are_listed() {
         let list = help.split("Commands:\n").nth(1).expect("a command list").to_owned();
         list.lines().take_while(|l| l.starts_with("  ")).filter_map(|l| l.split_whitespace().next()).map(str::to_owned).collect()
     };
-    let top = ["tag", "push", "pr", "manual", "check", "pick", "lock", "bump", "scope", "changelog", "gather", "help"];
+    let top = ["tag", "push", "pr", "manual", "check", "pick", "lock", "bump", "scope", "changelog", "gather", "publish", "help"];
     assert_eq!(commands(&["--help"]), top);
+    assert_eq!(commands(&["publish", "--help"]), ["list", "pending", "package", "semver", "help"]);
     assert_eq!(commands(&["changelog", "--help"]), ["check", "cut", "section", "need", "help"]);
     assert_eq!(commands(&["gather", "--help"]), ["lock", "pick", "help"]);
 }

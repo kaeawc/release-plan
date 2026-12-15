@@ -260,7 +260,7 @@ pub(crate) fn is_sha(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn checked(text: &str, what: &str) -> Result<(), Error> {
+pub(crate) fn checked(text: &str, what: &str) -> Result<(), Error> {
     if text.len() > MAX_BYTES {
         return Err(Error(format!("{what} has {} bytes, and at most {MAX_BYTES} are read", text.len())));
     }
