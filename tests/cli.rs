@@ -707,6 +707,195 @@ fn changelog_cut_folds_fragments_in_by_kind_and_deletes_them() {
     assert_eq!(run(&["changelog", "check"]).0, Some(2), "no changelog.d");
 }
 
+/// A fake `gh` for `gather`: prints the fixture named for the endpoint it was asked for, from `fake-gh/` beside its
+/// bin directory, and fails when there is none. Returns the bin directory to put first on `PATH`.
+#[cfg(unix)]
+fn fake_gh(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = root.join("fakebin");
+    std::fs::create_dir_all(&bin).expect("mkdir");
+    std::fs::create_dir_all(root.join("fake-gh")).expect("mkdir");
+    let script = "#!/bin/sh\n\
+        here=$(dirname \"$0\")\n\
+        fx=\"$here/../fake-gh\"\n\
+        show() { if [ -f \"$fx/$1\" ]; then cat \"$fx/$1\"; else echo \"fake gh: no fixture $1\" >&2; exit 1; fi; }\n\
+        case \"$*\" in\n\
+        *actions/workflows/ci.yml/runs*) sha=$(printf %s \"$*\" | sed -n 's/.*head_sha=\\([0-9a-f]*\\).*/\\1/p'); show \"verdict-$sha.json\" ;;\n\
+        *actions/runs/*) show run.json ;;\n\
+        *contents/Cargo.toml*) show cargo.toml ;;\n\
+        *git/tags/*) show tagobj.json ;;\n\
+        *git/commits/*) show commit.json ;;\n\
+        *matching-refs/heads/release-in-progress*) show refs-lock.json ;;\n\
+        *matching-refs/tags/v1.0.0*) show refs-tag.json ;;\n\
+        *matching-refs/tags/v*) show refs-tags.json ;;\n\
+        *) echo \"fake gh: unmatched: $*\" >&2; exit 1 ;;\n\
+        esac\n";
+    let gh = bin.join("gh");
+    std::fs::write(&gh, script).expect("write fake gh");
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).expect("chmod fake gh");
+    bin
+}
+
+/// Runs the binary in `root` with `path` as its `PATH` and these extra environment variables.
+#[cfg(unix)]
+fn release_plan_with_path(root: &Path, args: &[&str], path: &Path, envs: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_release-plan"))
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("PATH", path)
+        .envs(envs.iter().copied())
+        .output()
+        .expect("run release-plan");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[cfg(unix)]
+#[test]
+fn gather_lock_reads_the_facts_lock_decides_from() {
+    let root = repo("gather-lock");
+    git(&root, &["remote", "add", "origin", "https://github.com/example/repo.git"]);
+    let bin = fake_gh(&root);
+    let path = PathBuf::from(format!("{}:/usr/bin:/bin", bin.display()));
+    let fx = root.join("fake-gh");
+    let write = |name: &str, text: &str| std::fs::write(fx.join(name), text).expect("write fixture");
+    let run = |args: &[&str]| release_plan_with_path(&root, args, &path, &[]);
+    let lock_at = |owner_status: &str, tag_run: &str| {
+        release_plan(
+            &root,
+            &["lock", "--run", "999", "--owner", "111", "--owner-status", owner_status, "--held", "1.0.0", "--tag-run", tag_run],
+        )
+        .1
+    };
+
+    write("refs-lock.json", "[]\n");
+    assert_eq!(run(&["gather", "lock", "--run", "999"]), (Some(0), "owner=none\n".into(), String::new()));
+
+    let (lock_sha, parent, tagobj, tag_commit) = ("a".repeat(40), "b".repeat(40), "c".repeat(40), "d".repeat(40));
+    write("refs-lock.json", &format!(r#"[{{"ref":"refs/heads/release-in-progress","object":{{"sha":"{lock_sha}","type":"commit"}}}}]"#));
+    write("commit.json", &format!(r#"{{"message":"release lock: run 111\n","parents":[{{"sha":"{parent}"}}]}}"#));
+    // Only the lock is read for this run's own lock: no other fixture exists to read.
+    assert_eq!(run(&["gather", "lock", "--run", "111"]), (Some(0), "owner=111\n".into(), String::new()));
+
+    write("cargo.toml", "[package]\nversion = \"1.0.0\"\n");
+    write("run.json", r#"{"status":"completed","conclusion":"success"}"#);
+    write("refs-tag.json", &format!(r#"[{{"ref":"refs/tags/v1.0.0","object":{{"sha":"{tagobj}","type":"tag"}}}}]"#));
+    write("tagobj.json", &format!(r#"{{"object":{{"sha":"{tag_commit}","type":"commit"}},"message":"release: run 111\n"}}"#));
+    let want = "owner=111\nowner-status=success\nheld=1.0.0\ntag-run=111\n";
+    assert_eq!(run(&["gather", "lock", "--run", "999"]), (Some(0), want.into(), String::new()));
+    assert!(lock_at("success", "111").starts_with("action=delete\n"), "main is past 1.0.0 and the tag names the owner");
+
+    // An owner still running is refused by `lock`, and so is one that can't be read.
+    write("run.json", r#"{"status":"in_progress","conclusion":null}"#);
+    assert_eq!(run(&["gather", "lock", "--run", "999"]).1, "owner=111\nowner-status=in_progress\nheld=1.0.0\ntag-run=111\n");
+    assert!(lock_at("in_progress", "111").starts_with("action=refuse\n"));
+    std::fs::remove_file(fx.join("run.json")).expect("rm");
+    assert_eq!(run(&["gather", "lock", "--run", "999"]).1, "owner=111\nowner-status=unknown\nheld=1.0.0\ntag-run=111\n");
+    assert!(lock_at("unknown", "111").starts_with("action=refuse\n"));
+
+    // A lightweight tag names no run, and `lock` leaves that release to a person.
+    write("refs-tag.json", &format!(r#"[{{"ref":"refs/tags/v1.0.0","object":{{"sha":"{tag_commit}","type":"commit"}}}}]"#));
+    assert_eq!(run(&["gather", "lock", "--run", "999"]).1, "owner=111\nowner-status=unknown\nheld=1.0.0\ntag-run=unknown\n");
+    assert!(lock_at("unknown", "unknown").starts_with("action=refuse\n"));
+
+    // A lock that names no run stops at `owner=unknown`.
+    write("commit.json", &format!(r#"{{"message":"an ordinary commit","parents":[{{"sha":"{parent}"}}]}}"#));
+    assert_eq!(run(&["gather", "lock", "--run", "999"]), (Some(0), "owner=unknown\n".into(), String::new()));
+
+    // What can't be read is exit 2, prints nothing, and names what it was reading.
+    write("commit.json", &format!(r#"{{"message":"release lock: run 111\n","parents":[{{"sha":"{parent}"}}]}}"#));
+    write("refs-lock.json", "not json");
+    let (code, out, err) = run(&["gather", "lock", "--run", "999"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("release-in-progress"), "{err}");
+    std::fs::remove_file(fx.join("refs-lock.json")).expect("rm");
+    let (code, out, err) = run(&["gather", "lock", "--run", "999"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("gh api"), "{err}");
+
+    // Without `gh` on the PATH there is nothing to read with.
+    let empty = root.join("emptybin");
+    std::fs::create_dir_all(&empty).expect("mkdir");
+    let (code, out, err) =
+        release_plan_with_path(&root, &["gather", "lock", "--run", "999"], &empty, &[("GITHUB_REPOSITORY", "example/repo")]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("gh"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn gather_pick_lists_the_verdicts_pick_decides_from() {
+    let root = repo("gather-pick");
+    set_version(&root, "1.2.0");
+    git(&root, &["remote", "add", "origin", "https://github.com/example/repo.git"]);
+    let bin = fake_gh(&root);
+    let path = PathBuf::from(format!("{}:/usr/bin:/bin", bin.display()));
+    let fx = root.join("fake-gh");
+    let (tip, mid, old) = (head(&root, "HEAD"), head(&root, "HEAD^"), head(&root, "HEAD^^"));
+    let verdict = |sha: &str, status: &str, conclusion: &str| {
+        std::fs::write(
+            fx.join(format!("verdict-{sha}.json")),
+            format!(r#"{{"workflow_runs":[{{"status":{status:?},"conclusion":{conclusion}}}]}}"#),
+        )
+        .expect("write verdict");
+    };
+    let run = |args: &[&str]| release_plan_with_path(&root, args, &path, &[]);
+    let lines = |name: &str| std::fs::read_to_string(root.join(name)).expect("read commits").lines().map(str::to_owned).collect::<Vec<_>>();
+    let words = |name: &str| lines(name).iter().map(|l| l.rsplit(' ').next().unwrap_or_default().to_owned()).collect::<Vec<_>>();
+
+    // The tip is pending, the commit behind it green: two lines, and the third is never asked for.
+    verdict(&tip, "in_progress", "null");
+    verdict(&mid, "completed", r#""success""#);
+    write_refs_tags(&fx);
+    assert_eq!(run(&["gather", "pick", "--commits", "commits.txt"]), (Some(0), "highest=1.1.0\n".into(), String::new()));
+    assert_eq!(lines("commits.txt").len(), 2);
+    assert!(lines("commits.txt")[0].starts_with(&tip) && lines("commits.txt")[1].starts_with(&mid));
+    assert_eq!(words("commits.txt"), ["pending", "success"]);
+    let (code, out) = release_plan(&root, &["pick", "--commits", "commits.txt", "--highest", "1.1.0"]);
+    assert_eq!(code, Some(0));
+    assert!(out.starts_with("mode=wait\n"), "{out}");
+
+    // A required commit below the first green one is walked to, and `pick` then releases what contains it.
+    verdict(&tip, "completed", r#""failure""#);
+    verdict(&old, "completed", r#""failure""#);
+    assert_eq!(run(&["gather", "pick", "--commits", "required.txt", "--require", &old]).0, Some(0));
+    assert_eq!(words("required.txt"), ["failure", "success", "failure"]);
+    let (code, out) = release_plan(&root, &["pick", "--commits", "required.txt", "--highest", "none", "--require", &old]);
+    assert_eq!(code, Some(0));
+    assert!(out.starts_with("mode=release\n"), "{out}");
+
+    // Past the limit nothing can be C: the walk stops one past it, and says there are no tags.
+    verdict(&mid, "completed", r#""failure""#);
+    std::fs::remove_file(fx.join(format!("verdict-{old}.json"))).expect("rm");
+    write_refs_tags_empty(&fx);
+    assert_eq!(
+        run(&["gather", "pick", "--commits", "capped.txt", "--max-commits", "1"]),
+        (Some(0), "highest=none\n".into(), String::new())
+    );
+    assert_eq!(words("capped.txt"), ["failure", "failure"], "and the oldest commit's run was never asked for");
+    let (code, out, _) = run(&["gather", "pick", "--commits", "-", "--max-commits", "1"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(out.lines().count(), 3, "two commits and the highest line, on stdout together: {out}");
+    assert!(out.ends_with("highest=none\n"), "{out}");
+}
+
+#[cfg(unix)]
+fn write_refs_tags(fx: &Path) {
+    let sha = "e".repeat(40);
+    std::fs::write(
+        fx.join("refs-tags.json"),
+        format!(
+            r#"[{{"ref":"refs/tags/v1.0.0","object":{{"sha":"{sha}","type":"commit"}}}},{{"ref":"refs/tags/v1.1.0","object":{{"sha":"{sha}","type":"commit"}}}},{{"ref":"refs/tags/v-next","object":{{"sha":"{sha}","type":"commit"}}}}]"#
+        ),
+    )
+    .expect("write tags");
+}
+
+#[cfg(unix)]
+fn write_refs_tags_empty(fx: &Path) {
+    std::fs::write(fx.join("refs-tags.json"), "[]\n").expect("write tags");
+}
+
 /// The commands there were before `changelog`, unchanged, and `changelog`'s own.
 #[test]
 fn the_commands_are_listed() {
@@ -716,7 +905,8 @@ fn the_commands_are_listed() {
         let list = help.split("Commands:\n").nth(1).expect("a command list").to_owned();
         list.lines().take_while(|l| l.starts_with("  ")).filter_map(|l| l.split_whitespace().next()).map(str::to_owned).collect()
     };
-    let top = ["tag", "push", "pr", "manual", "check", "pick", "lock", "bump", "scope", "changelog", "help"];
+    let top = ["tag", "push", "pr", "manual", "check", "pick", "lock", "bump", "scope", "changelog", "gather", "help"];
     assert_eq!(commands(&["--help"]), top);
     assert_eq!(commands(&["changelog", "--help"]), ["check", "cut", "section", "help"]);
+    assert_eq!(commands(&["gather", "--help"]), ["lock", "pick", "help"]);
 }

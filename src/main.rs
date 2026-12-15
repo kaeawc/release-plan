@@ -8,7 +8,7 @@ use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 use semver::Version;
 
-use release_plan::{Changelog, Event, Policy, bump, decide, fragments, lock, manifest, pick, scope};
+use release_plan::{Changelog, Event, Policy, bump, decide, fragments, gather, lock, manifest, pick, scope};
 
 #[derive(Parser)]
 #[command(
@@ -134,6 +134,41 @@ enum Cmd {
         #[command(subcommand)]
         action: ChangelogCmd,
     },
+    /// The release workflow's facts, read from the GitHub API through `gh`, in the form `lock` and `pick` take.
+    Gather {
+        #[command(subcommand)]
+        action: GatherCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum GatherCmd {
+    /// What `lock` needs about the lock `release-in-progress`: `owner=`, and for another run's lock also
+    /// `owner-status=`, `held=` and `tag-run=`. Nothing here writes to GitHub.
+    Lock {
+        /// This run's id.
+        #[arg(long)]
+        run: u64,
+    },
+    /// What `pick` needs: main's first-parent commits from `--tip`, each with its own CI push run's verdict, written
+    /// to `--commits` (`-` for stdout), and `highest=`, the highest version that has a tag. Reads only.
+    Pick {
+        /// The commit to start from.
+        #[arg(long, default_value = "HEAD")]
+        tip: String,
+        /// Where the commits go, one a line: `<sha> <unix time> <status>`. Relative to `--root`; `-` is stdout.
+        #[arg(long, value_name = "PATH")]
+        commits: PathBuf,
+        /// A full SHA the walk must reach before it stops at the first green one.
+        #[arg(long, value_name = "SHA")]
+        require: Option<String>,
+        /// How many commits C may be behind the tip, as `pick` reads it: without an override the walk stops one past.
+        #[arg(long, default_value_t = 10)]
+        max_commits: usize,
+        /// Why a C over the limits is fine; its presence alone stops the walk's cap, as in the workflow.
+        #[arg(long = "override", value_name = "REASON")]
+        override_reason: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -226,6 +261,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Bump { released } => bump_files(root, &released),
         Cmd::Scope { base, head, binary_json } => only_versions(root, &base, &head, binary_json.as_deref()),
         Cmd::Changelog { action } => changelog(root, action),
+        Cmd::Gather { action } => gather_facts(root, action),
         command => release_event(root, command),
     }
 }
@@ -267,7 +303,7 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
             );
             (Event::PullRequest { release: branch.starts_with(&release_prefix), build_change, before, tagged, policy }, changelog)
         }
-        Cmd::Pick { .. } | Cmd::Lock { .. } | Cmd::Bump { .. } | Cmd::Scope { .. } | Cmd::Changelog { .. } => {
+        Cmd::Pick { .. } | Cmd::Lock { .. } | Cmd::Bump { .. } | Cmd::Scope { .. } | Cmd::Changelog { .. } | Cmd::Gather { .. } => {
             unreachable!("`run` decides these")
         }
     };
@@ -388,6 +424,122 @@ fn fragment_dir(root: &Path) -> anyhow::Result<Option<FragmentDir>> {
         }
     }
     Ok(Some(dir))
+}
+
+/// `gather lock` and `gather pick`: the workflow's reads, through `gh`. Every read succeeds before anything is
+/// printed or written, so a failed read leaves no half-answer behind; what can't be read is exit 2 naming it. The
+/// one exception is the owner run's status, which the workflow read as `unknown` when the run couldn't be read, and
+/// `lock` refuses on `unknown` either way.
+fn gather_facts(root: &Path, action: GatherCmd) -> anyhow::Result<ExitCode> {
+    let slug = repo_slug(root)?;
+    let api = format!("repos/{slug}");
+    match action {
+        GatherCmd::Lock { run } => {
+            let refs = gh(root, &["api", &format!("{api}/git/matching-refs/heads/release-in-progress")])
+                .context("read the release-in-progress branch")?;
+            let found = gather::find_ref(&refs, "refs/heads/release-in-progress").context("read the release-in-progress branch")?;
+            let Some(found) = found else {
+                println!("owner=none");
+                return Ok(ExitCode::SUCCESS);
+            };
+            let commit = gh(root, &["api", &format!("{api}/git/commits/{}", found.sha)]).context("read the lock commit")?;
+            let (lock_owner, parent) = gather::lock_commit(&commit).context("read the lock commit")?;
+            // `lock_commit` names a run or nobody; a lock that names none is that.
+            let lock::Owner::Run(owner) = lock_owner else {
+                println!("owner=unknown");
+                return Ok(ExitCode::SUCCESS);
+            };
+            if owner == run {
+                println!("owner={owner}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let status = match gh(root, &["api", &format!("{api}/actions/runs/{owner}")]) {
+                Ok(text) => gather::run_status(&text).context("read the lock owner's run")?,
+                Err(_) => "unknown".to_owned(),
+            };
+            let held_text =
+                gh(root, &["api", &format!("{api}/contents/Cargo.toml?ref={parent}"), "-H", "Accept: application/vnd.github.raw"])
+                    .with_context(|| format!("read Cargo.toml at the lock's parent, {parent}"))?;
+            let held = manifest::version(&held_text).with_context(|| format!("Cargo.toml at the lock's parent, {parent}"))?;
+            let tag_ref = format!("refs/tags/v{held}");
+            let refs = gh(root, &["api", &format!("{api}/git/matching-refs/tags/v{held}")]).context("read the version's tag")?;
+            let tag = match gather::find_ref(&refs, &tag_ref).context("read the version's tag")? {
+                None => lock::Tag::Missing,
+                Some(found) if found.object_type != "tag" => lock::Tag::Unnamed,
+                Some(found) => {
+                    let annotated = gh(root, &["api", &format!("{api}/git/tags/{}", found.sha)]).context("read the version's tag")?;
+                    gather::annotated_tag_run(&annotated).context("read the version's tag")?
+                }
+            };
+            let tag_run = match tag {
+                lock::Tag::Missing => "none".to_owned(),
+                lock::Tag::Unnamed => "unknown".to_owned(),
+                lock::Tag::Run(id) => id.to_string(),
+            };
+            print!("owner={owner}\nowner-status={status}\nheld={held}\ntag-run={tag_run}\n");
+            Ok(ExitCode::SUCCESS)
+        }
+        GatherCmd::Pick { tip, commits, require, max_commits, override_reason } => {
+            let log = git(root, &["log", "--first-parent", "--max-count=200", "--format=%H %ct", "--end-of-options", &tip])
+                .with_context(|| format!("read main's history from `{tip}`"))?;
+            let history = gather::parse_log(&log)?;
+            let mut need = gather::required(require.as_deref(), &history);
+            let mut listed: Vec<(String, pick::Status)> = Vec::new();
+            let mut lines: Vec<String> = Vec::new();
+            for (sha, time) in &history {
+                let runs =
+                    gh(root, &["api", &format!("{api}/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={sha}&per_page=1")])
+                        .with_context(|| format!("read ci.yml's run at {sha}"))?;
+                let status = gather::verdict(&runs).with_context(|| format!("ci.yml's run at {sha}"))?;
+                let word = match status {
+                    pick::Status::Success => "success",
+                    pick::Status::Failure => "failure",
+                    pick::Status::Cancelled => "cancelled",
+                    pick::Status::Pending => "pending",
+                    pick::Status::None => "none",
+                };
+                listed.push((sha.clone(), status));
+                lines.push(format!("{sha} {time} {word}"));
+                if need.as_deref() == Some(sha.as_str()) {
+                    need = None;
+                }
+                if gather::stopped(&listed, need.is_some(), max_commits, override_reason.is_some()) {
+                    break;
+                }
+            }
+            let tags = gh(root, &["api", "--paginate", &format!("{api}/git/matching-refs/tags/v")]).context("read the tags")?;
+            let highest = gather::highest(&tags).context("read the tags")?;
+            let highest = highest.map_or_else(|| "none".to_owned(), |v| v.to_string());
+            let body = format!("{}\n", lines.join("\n"));
+            if commits.as_os_str() == "-" {
+                println!("{body}highest={highest}");
+            } else {
+                std::fs::write(root.join(&commits), body).with_context(|| format!("write {}", commits.display()))?;
+                println!("highest={highest}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// Which repository `gh` reads: `$GITHUB_REPOSITORY` in the workflow, else the `origin` remote of this checkout.
+fn repo_slug(root: &Path) -> anyhow::Result<String> {
+    if let Ok(slug) = std::env::var("GITHUB_REPOSITORY")
+        && !slug.trim().is_empty()
+    {
+        return gather::slug(&slug).context("GITHUB_REPOSITORY");
+    }
+    let url = git(root, &["remote", "get-url", "origin"]).context("no origin remote, and GITHUB_REPOSITORY isn't set")?;
+    gather::slug_from_remote(url.trim()).context("the origin remote")
+}
+
+/// What `gh` prints, as UTF-8. It runs in `root`, so it reads the repository that checkout's remote names.
+fn gh(root: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let out = Command::new("gh").args(args).current_dir(root).output().context("start gh: is gh installed and on PATH?")?;
+    if !out.status.success() {
+        bail!("gh {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    String::from_utf8(out.stdout).with_context(|| format!("gh {}: not UTF-8", args.join(" ")))
 }
 
 fn read_if_there(path: &Path) -> anyhow::Result<Option<String>> {
