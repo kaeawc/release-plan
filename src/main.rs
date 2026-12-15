@@ -8,7 +8,7 @@ use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 use semver::Version;
 
-use release_plan::{Changelog, Event, Policy, bump, decide, lock, manifest, pick, scope};
+use release_plan::{Changelog, Event, Policy, bump, decide, fragments, lock, manifest, pick, scope};
 
 #[derive(Parser)]
 #[command(
@@ -129,6 +129,25 @@ enum Cmd {
         #[arg(long, value_name = "REV:PATH")]
         binary_json: Option<String>,
     },
+    /// CHANGELOG.md and its fragments, `changelog.d/<slug>.<kind>.md`.
+    Changelog {
+        #[command(subcommand)]
+        action: ChangelogCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ChangelogCmd {
+    /// Every fragment is named `<slug>.<kind>.md` and written as `- ` bullets, and nothing else is in `changelog.d/`.
+    Check,
+    /// Move Unreleased's entries and the fragments' under a new `## [VERSION] - DATE`, and delete the fragments.
+    Cut {
+        version: semver::Version,
+        /// YYYY-MM-DD.
+        date: String,
+    },
+    /// Print a version's entries, `Unreleased` too, without its heading: nothing if it has none.
+    Section { version: String },
 }
 
 #[derive(clap::Args)]
@@ -206,6 +225,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Cmd::Bump { released } => bump_files(root, &released),
         Cmd::Scope { base, head, binary_json } => only_versions(root, &base, &head, binary_json.as_deref()),
+        Cmd::Changelog { action } => changelog(root, action),
         command => release_event(root, command),
     }
 }
@@ -247,7 +267,9 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
             );
             (Event::PullRequest { release: branch.starts_with(&release_prefix), build_change, before, tagged, policy }, changelog)
         }
-        Cmd::Pick { .. } | Cmd::Lock { .. } | Cmd::Bump { .. } | Cmd::Scope { .. } => unreachable!("`run` decides these"),
+        Cmd::Pick { .. } | Cmd::Lock { .. } | Cmd::Bump { .. } | Cmd::Scope { .. } | Cmd::Changelog { .. } => {
+            unreachable!("`run` decides these")
+        }
     };
     // Read whatever the event decides, so a file that can't be read is never hidden by a skip.
     let decision = match changelog.path {
@@ -286,6 +308,86 @@ fn bump_files(root: &Path, released: &Version) -> anyhow::Result<ExitCode> {
     println!("version={next}");
     println!("changed={}", files.iter().map(|(p, _, _)| *p).collect::<Vec<_>>().join(" "));
     Ok(ExitCode::SUCCESS)
+}
+
+/// `changelog check`, `cut` and `section`. Problems with the fragments or the changelog go to stderr and exit 1.
+fn changelog(root: &Path, action: ChangelogCmd) -> anyhow::Result<ExitCode> {
+    let problems = |lines: &str| {
+        for line in lines.lines() {
+            eprintln!("release-plan: {line}");
+        }
+        ExitCode::from(1)
+    };
+    match action {
+        ChangelogCmd::Check => {
+            let dir = fragment_dir(root)?.with_context(|| format!("no changelog.d/ in {}", root.display()))?;
+            let found = fragments::check(&dir.fragments(), &dir.others());
+            Ok(if found.is_empty() { ExitCode::SUCCESS } else { problems(&found.join("\n")) })
+        }
+        ChangelogCmd::Cut { version, date } => {
+            let path = root.join("CHANGELOG.md");
+            let text = read(&path)?;
+            let dir = fragment_dir(root)?.unwrap_or_default();
+            let new = match fragments::cut(&text, &dir.fragments(), &dir.others(), &version, &date) {
+                Ok(new) => new,
+                Err(e) => return Ok(problems(&e.to_string())),
+            };
+            std::fs::write(&path, new).with_context(|| format!("write {}", path.display()))?;
+            for (name, _) in &dir.files {
+                let file = root.join("changelog.d").join(name);
+                std::fs::remove_file(&file).with_context(|| format!("delete {}", file.display()))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ChangelogCmd::Section { version } => {
+            print!("{}", fragments::section(&read(&root.join("CHANGELOG.md"))?, &version));
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// What `changelog.d/` holds: its fragments, read, and the names of everything else in it.
+#[derive(Default)]
+struct FragmentDir {
+    files: Vec<(String, String)>,
+    others: Vec<String>,
+}
+
+impl FragmentDir {
+    fn fragments(&self) -> Vec<fragments::Fragment<'_>> {
+        self.files.iter().map(|(name, text)| fragments::Fragment { name, text }).collect()
+    }
+
+    fn others(&self) -> Vec<&str> {
+        self.others.iter().map(String::as_str).collect()
+    }
+}
+
+/// `changelog.d/` under `root`, `None` if there is none. A link is never followed: it is one of the others.
+fn fragment_dir(root: &Path) -> anyhow::Result<Option<FragmentDir>> {
+    let path = root.join("changelog.d");
+    let entries = match std::fs::read_dir(&path) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let mut dir = FragmentDir::default();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {}", path.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = entry.file_type().with_context(|| format!("read {}", entry.path().display()))?;
+        // `x.MD` isn't one: `check` names it, where a case-insensitive match would pass a name `cut` can't read.
+        let fragment = name.strip_suffix(".md").is_some();
+        if kind.is_file() && fragment && entry.file_name().to_str().is_some() {
+            if name != "README.md" {
+                let text = read(&entry.path())?;
+                dir.files.push((name, text));
+            }
+        } else {
+            dir.others.push(name);
+        }
+    }
+    Ok(Some(dir))
 }
 
 fn read_if_there(path: &Path) -> anyhow::Result<Option<String>> {

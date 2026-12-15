@@ -10,6 +10,8 @@
 //! the lock, [`pick`] which commit to release, [`bump`] what the pull request after it writes, and [`scope`] whether a
 //! pull request only moves versions.
 //!
+//! [`fragments`] checks the changelog fragments in `changelog.d/` and folds them into `CHANGELOG.md` at a release.
+//!
 //! Manifests, changelogs and tags can come from strangers. The work grows in proportion to their length, so limit that for
 //! a changelog; [`manifest`] has limits of its own. A reason or an error can repeat a tag or a path from the event.
 //!
@@ -37,6 +39,7 @@
 pub mod bump;
 mod changelog;
 mod decide;
+pub mod fragments;
 pub mod lock;
 pub mod manifest;
 #[cfg(test)]
