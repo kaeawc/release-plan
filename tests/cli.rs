@@ -724,7 +724,7 @@ fn fake_cargo(root: &Path) -> PathBuf {
         fx=\"$here/../fake-cargo\"\n\
         case \"$1\" in\n\
         metadata) cat \"$fx/metadata.json\" ;;\n\
-        *) printf '%s\\n' \"$*\" >> \"$fx/calls.log\"; if [ -f \"$fx/fail\" ]; then echo \"fake cargo: failing as asked\" >&2; exit 101; fi ;;\n\
+        *) printf '%s\\n' \"$*\" >> \"$fx/calls.log\"; if [ \"$1\" = publish ]; then printf 'publish token-env=%s\\n' \"${CARGO_REGISTRY_TOKEN:+set}\" >> \"$fx/calls.log\"; if [ -f \"$fx/sleep\" ]; then echo $$ > \"$fx/sleep.pid\"; exec sleep 30; fi; fi; if [ -f \"$fx/fail\" ]; then echo \"fake cargo: failing as asked\" >&2; exit 101; fi ;;\n\
         esac\n";
     let cargo = bin.join("cargo");
     std::fs::write(&cargo, script).expect("write fake cargo");
@@ -836,6 +836,64 @@ fn serve_index(routes: Vec<(String, u16, String)>, conns: usize) -> (u16, std::t
     (port, handle)
 }
 
+/// A fake crates.io and OIDC provider for `publish-crate`: answers by path, records `METHOD path auth=…` lines, and
+/// serves until the test process ends. `fail_mint` makes the token exchange refuse.
+#[cfg(unix)]
+fn serve_crates(fail_mint: bool) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let served = log.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let request = String::from_utf8_lossy(&buf).into_owned();
+            let mut head = request.split("\r\n\r\n");
+            let first = head.next().unwrap_or_default().to_owned();
+            let method_path: Vec<&str> = first.split_whitespace().collect();
+            let (method, path) = (method_path.first().copied().unwrap_or_default(), method_path.get(1).copied().unwrap_or_default());
+            let auth = request
+                .lines()
+                .find_map(|l| l.to_lowercase().strip_prefix("authorization:").map(|v| v.trim().to_owned()))
+                .unwrap_or_default();
+            served.lock().expect("log").push(format!("{method} {path} auth={auth}"));
+            let (code, body): (u16, String) = match (method, path) {
+                ("GET", "/crates/gamma") => (200, r#"{"versions":[{"num":"0.3.0"}]}"#.into()),
+                ("GET", "/crates/ghost") => (404, "{}".into()),
+                ("GET", p) if p.starts_with("/crates/") => (200, r#"{"versions":[{"num":"0.1.0"}]}"#.into()),
+                ("GET", p) if p.starts_with("/oidc") => {
+                    if auth == "bearer test-oidc" {
+                        (200, r#"{"value":"jwt-123"}"#.into())
+                    } else {
+                        (401, "{}".into())
+                    }
+                }
+                ("POST", "/trusted_publishing/tokens") => {
+                    if fail_mint || !request.contains("jwt-123") {
+                        (401, "{}".into())
+                    } else {
+                        (200, r#"{"token":"tok-123"}"#.into())
+                    }
+                }
+                ("DELETE", "/trusted_publishing/tokens") => (200, "{}".into()),
+                _ => (404, "{}".into()),
+            };
+            let _ = write!(stream, "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (port, log)
+}
+
 #[cfg(unix)]
 #[test]
 fn publish_pending_reads_the_index_over_http_and_stops_on_an_error() {
@@ -865,6 +923,121 @@ fn publish_pending_reads_the_index_over_http_and_stops_on_an_error() {
     assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
     assert!(err.contains("index lookup for alpha returned HTTP 500"), "{err}");
     server.join().expect("server");
+}
+
+#[cfg(unix)]
+#[test]
+#[expect(clippy::disallowed_methods, reason = "waiting for the fake cargo to start publishing")]
+fn publish_crate_mints_publishes_and_revokes_on_every_exit() {
+    use std::io::Write as _;
+    let root = repo("publish-crate");
+    let cargo = fake_cargo(&root);
+    let fx = root.join("fake-cargo");
+    let (port, log) = serve_crates(false);
+    let api = format!("http://127.0.0.1:{port}");
+    let oidc = format!("http://127.0.0.1:{port}/oidc");
+    let lines = || log.lock().expect("log").clone();
+    let deletes = || lines().iter().filter(|l| l.starts_with("DELETE")).count();
+    let run = |name: &str, version: &str| {
+        release_plan_with_path(
+            &root,
+            &["publish-crate", "--name", name, "--version", version, "--api", &api, "--token-url", &oidc],
+            Path::new("/usr/bin:/bin"),
+            &[("CARGO", cargo.to_str().expect("cargo path")), ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "test-oidc")],
+        )
+    };
+
+    // The whole exchange, in order, with the token only in cargo's environment and the revoke last.
+    assert_eq!(run("alpha", "0.2.0").0, Some(0));
+    let seen = lines();
+    let at = |needle: &str| seen.iter().position(|l| l.contains(needle)).expect(needle);
+    assert!(
+        at("GET /crates/alpha") < at("GET /oidc")
+            && at("GET /oidc") < at("POST /trusted_publishing/tokens")
+            && at("POST /trusted_publishing/tokens") < at("DELETE /trusted_publishing/tokens"),
+        "{seen:?}"
+    );
+    assert!(seen.iter().any(|l| l.contains("DELETE /trusted_publishing/tokens auth=bearer tok-123")), "{seen:?}");
+    let calls = std::fs::read_to_string(fx.join("calls.log")).expect("calls");
+    assert!(calls.contains("publish --locked") && calls.contains("publish token-env=set"), "{calls}");
+    assert!(!calls.contains("tok-123"), "the token is never in a command line: {calls}");
+
+    // Already out, and not on crates.io at all: nothing is minted.
+    let (code, out, _) = run("gamma", "0.3.0");
+    assert_eq!((code, out.as_str()), (Some(0), "gamma 0.3.0 is already on crates.io\n"));
+    let (code, out, _) = run("ghost", "1.0.0");
+    assert_eq!(code, Some(0));
+    assert!(out.contains("::warning::ghost isn't on crates.io yet"), "{out}");
+    assert_eq!(lines().iter().filter(|l| l.contains("trusted_publishing")).count(), 2, "only alpha's POST and DELETE so far");
+
+    // A failed publish still revokes.
+    std::fs::write(fx.join("fail"), "").expect("write fail");
+    let before = deletes();
+    let (code, _, err) = run("alpha", "0.2.0");
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("cargo publish failed"), "{err}");
+    assert_eq!(deletes(), before + 1);
+    std::fs::remove_file(fx.join("fail")).expect("rm fail");
+
+    // An interrupt stops cargo and revokes too, exiting 130.
+    std::fs::write(fx.join("sleep"), "").expect("write sleep");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_release-plan"))
+        .arg("-C")
+        .arg(&root)
+        .args(["publish-crate", "--name", "alpha", "--version", "0.2.0", "--api", &api, "--token-url", &oidc])
+        .env("PATH", "/usr/bin:/bin")
+        .env("CARGO", cargo.to_str().expect("cargo path"))
+        .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "test-oidc")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn publish-crate");
+    let parent = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = child.stdin.take();
+        let _ = tx.send(child.wait_with_output().expect("wait").status.code());
+    });
+    let pid_file = fx.join("sleep.pid");
+    for _ in 0..200 {
+        if pid_file.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(pid_file.exists(), "cargo publish is running");
+    assert!(Command::new("kill").args(["-INT", &parent.to_string()]).status().expect("kill").success());
+    let code = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("publish-crate exits after the interrupt");
+    assert_eq!(code, Some(130));
+    assert_eq!(deletes(), before + 2, "revoked on interrupt too: {:?}", lines());
+    std::fs::remove_file(fx.join("sleep")).expect("rm sleep");
+    let _ = std::io::stdout().flush();
+
+    // A refused mint publishes nothing and revokes nothing — there is no token to revoke.
+    let (port, log) = serve_crates(true);
+    let before_calls = std::fs::read_to_string(fx.join("calls.log")).expect("calls");
+    let (code, _, err) = release_plan_with_path(
+        &root,
+        &[
+            "publish-crate",
+            "--name",
+            "alpha",
+            "--version",
+            "0.2.0",
+            "--api",
+            &format!("http://127.0.0.1:{port}"),
+            "--token-url",
+            &format!("http://127.0.0.1:{port}/oidc"),
+        ],
+        Path::new("/usr/bin:/bin"),
+        &[("CARGO", cargo.to_str().expect("cargo path")), ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "test-oidc")],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("issued no token"), "{err}");
+    let seen = log.lock().expect("log").clone();
+    assert!(!seen.iter().any(|l| l.starts_with("DELETE")), "{seen:?}");
+    assert_eq!(std::fs::read_to_string(fx.join("calls.log")).expect("calls"), before_calls);
 }
 
 /// A fake `gh` for `gather`: prints the fixture named for the endpoint it was asked for, from `fake-gh/` beside its
@@ -1265,7 +1438,22 @@ fn the_commands_are_listed() {
         let list = help.split("Commands:\n").nth(1).expect("a command list").to_owned();
         list.lines().take_while(|l| l.starts_with("  ")).filter_map(|l| l.split_whitespace().next()).map(str::to_owned).collect()
     };
-    let top = ["tag", "push", "pr", "manual", "check", "pick", "lock", "bump", "scope", "changelog", "gather", "publish", "help"];
+    let top = [
+        "tag",
+        "push",
+        "pr",
+        "manual",
+        "check",
+        "pick",
+        "lock",
+        "bump",
+        "scope",
+        "changelog",
+        "gather",
+        "publish",
+        "publish-crate",
+        "help",
+    ];
     assert_eq!(commands(&["--help"]), top);
     assert_eq!(commands(&["publish", "--help"]), ["list", "pending", "package", "semver", "help"]);
     assert_eq!(commands(&["changelog", "--help"]), ["check", "cut", "section", "need", "help"]);

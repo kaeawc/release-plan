@@ -127,6 +127,71 @@ pub fn pending(krate: &Crate, published: &[Version]) -> Option<Pending> {
     Some(Pending { name: krate.name.clone(), version: krate.version.clone(), has_earlier: !published.is_empty() })
 }
 
+/// Whether `version` is among a crate's published versions, from the crates.io API's answer for the crate
+/// (`GET /crates/<name>`, its `versions[].num`).
+///
+/// # Errors
+///
+/// When the text isn't that answer, or a listed version isn't one.
+pub fn crate_has_version(text: &str, version: &Version) -> Result<bool, Error> {
+    let answer = one(text, "crates.io's answer for the crate")?;
+    let mut found = false;
+    for entry in array(&answer, "versions", "crates.io's answer for the crate")? {
+        let num = field(entry, "num", "a listed version")?;
+        found |=
+            Version::parse(num).map(|v| &v == version).map_err(|_| Error(format!("crates.io listed version `{num}`, which isn't one")))?;
+    }
+    Ok(found)
+}
+
+/// The OIDC token URL with its audience: the value appended as the workflow appended it, `?audience=crates.io` on a
+/// bare URL, `&audience=crates.io` on one already carrying a query.
+pub fn oidc_url(base: &str) -> String {
+    format!("{base}{}audience=crates.io", if base.contains('?') { "&" } else { "?" })
+}
+
+/// The JWT in an OIDC provider's answer (`{"value": …}`), as the token request body carries it. The caller keeps
+/// it secret: it is never in an error here.
+///
+/// # Errors
+///
+/// When the text isn't that answer, or the value is empty.
+pub fn oidc_value(text: &str) -> Result<String, Error> {
+    let answer = one(text, "the OIDC provider's answer")?;
+    nonempty(&answer, "value", "the OIDC provider's answer")
+}
+
+/// The body of the trusted-publishing token request: `{"jwt": …}`.
+///
+/// # Errors
+///
+/// When the JWT is empty.
+pub fn token_request(jwt: &str) -> Result<String, Error> {
+    if jwt.is_empty() {
+        return Err(Error("the OIDC provider gave no JWT".into()));
+    }
+    serde_json::to_string(&serde_json::json!({"jwt": jwt})).map_err(|e| Error(format!("the token request can't be written: {e}")))
+}
+
+/// The minted token in crates.io's answer to the token request (`{"token": …}`). An empty one is the workflow's
+/// "issued no token", which usually means the trusted publisher isn't configured for this repository.
+///
+/// # Errors
+///
+/// When the text isn't that answer, or the token is empty.
+pub fn trusted_token(text: &str) -> Result<String, Error> {
+    let answer = one(text, "crates.io's token answer")?;
+    nonempty(&answer, "token", "crates.io's token answer")
+}
+
+fn nonempty(value: &Value, key: &str, what: &str) -> Result<String, Error> {
+    match value.get(key).and_then(Value::as_str) {
+        Some(text) if !text.is_empty() => Ok(text.to_owned()),
+        Some(_) => Err(Error(format!("{what} has an empty `{key}`"))),
+        None => Err(Error(format!("{what} has no text `{key}`"))),
+    }
+}
+
 fn array<'a>(value: &'a Value, key: &str, what: &str) -> Result<Vec<&'a Value>, Error> {
     value.get(key).and_then(Value::as_array).map(|a| a.iter().collect()).ok_or_else(|| Error(format!("{what}: `{key}` isn't a list")))
 }
@@ -211,6 +276,36 @@ mod tests {
         }
         let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
         assert!(published_versions(&deep).is_err(), "past the depth a real entry nests, refused before parsing");
+    }
+
+    #[test]
+    fn a_crate_answer_says_whether_the_version_is_out() {
+        let text = r#"{"versions":[{"num":"0.1.0"},{"num":"0.2.0"}]}"#;
+        assert!(crate_has_version(text, &v("0.2.0")).unwrap());
+        assert!(!crate_has_version(text, &v("0.3.0")).unwrap());
+        assert!(!crate_has_version(r#"{"versions":[]}"#, &v("0.2.0")).unwrap());
+        for bad in ["{}", r#"{"versions":[{"num":"soon"}]}"#, r#"{"versions":[{"n":"0.2.0"}]}"#, "not json"] {
+            assert!(crate_has_version(bad, &v("0.2.0")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_token_exchange_answers_are_read_strictly_and_never_echoed() {
+        assert_eq!(oidc_url("https://oidc.example/token"), "https://oidc.example/token?audience=crates.io");
+        assert_eq!(oidc_url("https://oidc.example/token?run=1"), "https://oidc.example/token?run=1&audience=crates.io");
+        assert_eq!(oidc_value(r#"{"value":"jwt-1"}"#).unwrap(), "jwt-1");
+        for bad in ["{}", r#"{"value":""}"#, r#"{"value":3}"#, "not json"] {
+            assert!(oidc_value(bad).is_err(), "{bad}");
+        }
+        assert_eq!(token_request("jwt-1").unwrap(), r#"{"jwt":"jwt-1"}"#);
+        assert!(token_request("").is_err());
+        assert_eq!(trusted_token(r#"{"token":"tok-1"}"#).unwrap(), "tok-1");
+        for bad in ["{}", r#"{"token":""}"#, r#"{"token":null}"#, "not json"] {
+            assert!(trusted_token(bad).is_err(), "{bad}");
+        }
+        // Even a malformed answer's error carries neither secret.
+        let err = trusted_token("{}").unwrap_err().to_string();
+        assert!(!err.contains("tok-1") && !err.contains("jwt-1"), "{err}");
     }
 
     #[test]
