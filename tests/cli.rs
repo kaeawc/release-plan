@@ -1552,6 +1552,8 @@ fn advance_moves_a_branch_forward_only() {
     std::fs::create_dir_all(&bare).expect("mkdir");
     git(&bare, &["init", "-q", "--bare"]);
     git(&root, &["remote", "add", "origin", bare.to_str().expect("UTF-8")]);
+    // The runner's git may start on `master`: name the branch, so the default-branch case below is tested.
+    git(&root, &["checkout", "-q", "-B", "main"]);
     git(&root, &["push", "-q", "origin", "main"]);
     let (tip, mid) = (head(&root, "HEAD"), head(&root, "HEAD^"));
     let remote_tip = |branch: &str| {
