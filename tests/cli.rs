@@ -1543,6 +1543,69 @@ fn changelog_need_is_satisfied_by_an_entry_a_label_dependabot_or_the_body() {
     );
 }
 
+/// `advance` keeps a branch at C, fast-forward only, against a real origin.
+#[test]
+fn advance_moves_a_branch_forward_only() {
+    let root = repo("advance");
+    let bare = root.with_file_name("advance-origin.git");
+    let _ = std::fs::remove_dir_all(&bare);
+    std::fs::create_dir_all(&bare).expect("mkdir");
+    git(&bare, &["init", "-q", "--bare"]);
+    git(&root, &["remote", "add", "origin", bare.to_str().expect("UTF-8")]);
+    git(&root, &["push", "-q", "origin", "main"]);
+    let (tip, mid) = (head(&root, "HEAD"), head(&root, "HEAD^"));
+    let remote_tip = |branch: &str| {
+        let out =
+            Command::new("git").args(["ls-remote", bare.to_str().expect("UTF-8"), &format!("refs/heads/{branch}")]).output().expect("git");
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.split_whitespace().next().map(str::to_owned)
+    };
+    let list = format!("{tip} 3 failure\n{mid} 2 success\n");
+    std::fs::write(root.join("commits.txt"), &list).expect("write commits");
+    let run = |branch: &str| release_plan(&root, &["advance", "--branch", branch, "--commits", "commits.txt"]);
+
+    // No branch: made at C.
+    let (code, out) = run("green");
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("action=create") && out.contains(&format!("to={mid}")), "{out}");
+    assert_eq!(remote_tip("green").as_deref(), Some(mid.as_str()));
+
+    // Again: nothing.
+    let (code, out) = run("green");
+    assert_eq!(code, Some(0));
+    assert!(out.contains("action=none"), "{out}");
+    assert_eq!(remote_tip("green").as_deref(), Some(mid.as_str()));
+
+    // A branch ahead of C (on the tip): refused, never moved backwards.
+    git(&root, &["checkout", "-q", "-B", "ahead", &tip]);
+    git(&root, &["push", "-q", "origin", "ahead"]);
+    git(&root, &["checkout", "-q", "main"]);
+    let (code, out) = run("ahead");
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("action=refuse") && out.contains("backwards"), "{out}");
+    assert_eq!(remote_tip("ahead").as_deref(), Some(tip.as_str()));
+
+    // Another branch that is not on this history: refused, it could be a rewrite.
+    git(&root, &["checkout", "-q", "-b", "side", &mid]);
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "side"]);
+    git(&root, &["push", "-q", "origin", "side"]);
+    git(&root, &["checkout", "-q", "main"]);
+    let (code, out) = run("side");
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("action=refuse"), "{out}");
+
+    // The default branch is never pushed to.
+    let (code, out) = run("main");
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+
+    // No green commit at all: refused.
+    std::fs::write(root.join("red.txt"), format!("{tip} 3 failure\n{mid} 2 failure\n")).expect("write");
+    let (code, out) = release_plan(&root, &["advance", "--branch", "green", "--commits", "red.txt"]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("action=refuse"), "{out}");
+    assert_eq!(remote_tip("green").as_deref(), Some(mid.as_str()), "left where it was");
+}
+
 /// The commands there were before `changelog`, unchanged, and `changelog`'s own.
 #[test]
 fn the_commands_are_listed() {
@@ -1558,6 +1621,7 @@ fn the_commands_are_listed() {
         "pr",
         "manual",
         "check",
+        "advance",
         "pick",
         "lock",
         "bump",

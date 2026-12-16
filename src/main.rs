@@ -8,7 +8,7 @@ use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 use semver::Version;
 
-use release_plan::{Changelog, Event, Policy, apicommit, bump, decide, fragments, gather, lock, manifest, pick, publish, scope};
+use release_plan::{Changelog, Event, Policy, advance, apicommit, bump, decide, fragments, gather, lock, manifest, pick, publish, scope};
 
 #[derive(Parser)]
 #[command(
@@ -67,6 +67,18 @@ enum Cmd {
     Manual,
     /// Check that the versions the workspace pins its own crates to, and those of these other manifests, are its own.
     Check { manifests: Vec<PathBuf> },
+    /// Keep `--branch` at the newest green commit (C), fast-forward only: for consumers that can follow only a
+    /// branch tip. It never moves backwards and never rewrites the branch, and refuses `main`.
+    Advance {
+        /// The branch to keep at C, such as `green`. Pushed to `origin` without force.
+        #[arg(long)]
+        branch: String,
+        /// Main's first-parent commits, the tip first, one a line: `<sha> <unix time> <status>`, as `pick` reads
+        /// them (`gather pick` writes them). Relative to `--root`; `-` reads them from stdin. A stricter list (only
+        /// commits whose post-merge runs passed too) makes a stricter tier.
+        #[arg(long, value_name = "PATH")]
+        commits: PathBuf,
+    },
     /// A release dispatched from main: which commit to tag, the newest whose own CI run passed.
     Pick {
         /// The main branch's first-parent commits, the tip first, one a line: `<sha> <unix time> <status>`, the status
@@ -359,6 +371,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             print!("{}", lock::decide(&lock::Facts { run, owner, status, tag, main_past })?);
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Advance { branch, commits } => advance_branch(root, &branch, &commits),
         Cmd::Bump { released, open_pr, branch, base, includes } => {
             let bumped = bump_write(root, &released)?;
             let (mut changed, mut pr) = (bumped.changed.clone(), None);
@@ -420,6 +433,7 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
             (Event::PullRequest { release: branch.starts_with(&release_prefix), build_change, before, tagged, policy }, changelog)
         }
         Cmd::Pick { .. }
+        | Cmd::Advance { .. }
         | Cmd::Lock { .. }
         | Cmd::Bump { .. }
         | Cmd::Scope { .. }
@@ -1239,6 +1253,45 @@ fn publish_crate(root: &Path, name: &str, version: &Version, api: &str, token_ur
         Ok(status) => bail!("cargo publish failed with {status}"),
         Err(e) => Err(e),
     }
+}
+
+/// `advance`: keeps a branch at C, fast-forward only. Reads the branch from `origin`, pushes to it without force,
+/// and refuses the repository's default branch (never push to `main`).
+fn advance_branch(root: &Path, branch: &str, commits: &Path) -> anyhow::Result<ExitCode> {
+    let branch = apicommit::branch_name(branch).context("--branch")?;
+    let default = default_branch(root);
+    ensure!(branch != default, "`{branch}` is the default branch: advance keeps a branch like `green`, and never pushes to {default}");
+    let text = if commits.as_os_str() == "-" { stdin_text()? } else { read(&root.join(commits))? };
+    let commits = pick::parse_commits(&text).context("--commits")?;
+    let tip = git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")])
+        .ok()
+        .or_else(|| git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).ok())
+        .map(|sha| sha.trim().to_owned());
+    let answer = advance::decide(&commits, tip.as_deref())?;
+    if matches!(answer.action, advance::Action::Move | advance::Action::Create)
+        && let Some(to) = &answer.to
+    {
+        // No --force: a branch that moved under us makes this fail rather than rewrite it.
+        git(root, &["push", "origin", &format!("{to}:refs/heads/{branch}")]).with_context(|| format!("push {branch} to {to}"))?;
+    }
+    println!("branch={branch}");
+    println!("from={}", tip.as_deref().unwrap_or("none"));
+    println!("to={}", answer.to.as_deref().unwrap_or("none"));
+    print!("{answer}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The repository's default branch, from `origin/HEAD`, else `main` or `master` if one is there.
+fn default_branch(root: &Path) -> String {
+    if let Ok(head) = git(root, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]) {
+        return head.trim().trim_start_matches("origin/").to_owned();
+    }
+    for name in ["main", "master"] {
+        if git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{name}")]).is_ok() {
+            return name.to_owned();
+        }
+    }
+    "main".to_owned()
 }
 
 fn stdin_text() -> anyhow::Result<String> {

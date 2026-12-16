@@ -203,6 +203,16 @@ error. `-` reads them from stdin. `--highest` is the highest version that has a 
 
 `left-out` lists the commits newer than C, which this release doesn't contain.
 
+### advance
+
+```bash
+release-plan advance --branch green --commits commits.txt
+```
+
+Keeps a branch at C, the newest commit whose own CI run passed, for consumers that can follow only a branch tip: a deploy pipeline that builds a branch, a dev image rebuilt from one, or a contributor who wants the newest green commit without searching for it. `--commits` is the list `pick` reads (`gather pick` writes it: `<sha> <unix time> <status>`, the tip first), so a stricter tier is just a stricter list — for example only commits whose post-merge runs passed too.
+
+It is fast-forward only: it prints `branch=`, `from=`, `to=`, `action=` and `why=`, and pushes `to` to `origin` without force only when `action=move` (the branch is behind C) or `action=create` (there is no branch yet). It refuses when the branch is already newer than C (it would go backwards), when the branch's commit isn't on `main`'s history from the tip (it could rewrite it), or when no commit has a green run; `action=none` when it is at C already. It never pushes to the repository's default branch. Protect the branch so only the release app may push and only fast-forward: `advance` never rewrites, and the protection is what makes that hold for everyone else too.
+
 ### bump
 
 ```bash

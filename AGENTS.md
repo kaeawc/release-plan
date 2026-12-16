@@ -10,6 +10,8 @@ Decides what a push, tag or pull request would release, before anything builds.
 - `src/fragments.rs`: `changelog.d/` fragments, checked and cut into `CHANGELOG.md`, a version's section, and whether
   a change to shipped code needs a fragment. No files.
 - `src/manifest.rs`: versions in `Cargo.toml`.
+- `src/advance.rs`: the branch kept at the newest green commit, fast-forward only (never backwards, never
+  rewriting). No git.
 - `src/lock.rs`, `src/pick.rs`, `src/bump.rs`, `src/scope.rs`: the release from green, each a decision from facts and
   text. `src/model.rs` drives `lock` and `pick` through random sequences against the invariants (tests only).
 - `src/gather.rs` (only with the `cli` feature): the GitHub API's answers `gather` reads, as the facts `lock` and

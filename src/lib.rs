@@ -6,6 +6,8 @@
 //! The caller gathers the facts, and a wrong one can release by mistake. One that you don't have is `None` or an error,
 //! never a guess.
 //!
+//! [`advance`] keeps a branch at the newest green commit, for consumers that can follow only a branch tip.
+//!
 //! A release from green, dispatched by hand, is decided in steps: [`lock`] says what to do about a release that holds
 //! the lock, [`pick`] which commit to release, [`bump`] what the pull request after it writes, and [`scope`] whether a
 //! pull request only moves versions.
@@ -39,6 +41,7 @@
 #![warn(missing_docs)]
 #![warn(clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
+pub mod advance;
 #[cfg(feature = "cli")]
 pub mod apicommit;
 pub mod bump;
