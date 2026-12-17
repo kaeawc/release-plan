@@ -1618,6 +1618,9 @@ fn release_opens_the_release_pull_request() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("src")).expect("mkdir");
     git(&root, &["init", "-q"]);
+    // The binary commits, and a CI runner has no git identity of its own.
+    git(&root, &["config", "user.name", "t"]);
+    git(&root, &["config", "user.email", "t@example.invalid"]);
     let write = |path: &str, text: &str| {
         let full = root.join(path);
         std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
