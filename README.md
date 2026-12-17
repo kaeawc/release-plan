@@ -362,6 +362,8 @@ release-plan binstall --manifest apps/rb/Cargo.toml --dist dist --label 0.4.0 [-
 release-plan notes --tag v0.4.0 [--rev <sha>] [--install install.md] [--changelog CHANGELOG.md]
 release-plan init environments        # release and crates-io, deployable only from main and v* tags
 release-plan init first-publish       # the crates crates.io has never seen, then the trusted-publisher steps
+release-plan package --label 0.4.0 --target x86_64-unknown-linux-gnu --binary target/release/release-plan --file README.md
+release-plan smoke --label 0.4.0 --version 0.4.0 --target x86_64-unknown-linux-gnu
 ```
 
 - `license` reads root `Cargo.toml`'s `[workspace.package]` (or `[package]`) license, the one place it is chosen. `--brew` writes `license "MIT"`, or `license any_of: [...]` for a choice.
@@ -369,8 +371,9 @@ release-plan init first-publish       # the crates crates.io has never seen, the
 - `preflight` fails (exit 1) at `error` for a publishable crate crates.io has never seen, and always warns for a missing `release` (or `crates-io`) environment: GitHub would create it without the deployment rules that keep it to `main` and `v*`. Secrets can't be read with the workflow token, so none are checked. `--index` as for `publish`.
 - `brew` renders the Homebrew formula from a release's `SHA256SUMS`: the class defaults from the repository name and the homepage to its URL. Pushing it to a tap stays the workflow's.
 - `binstall` checks each shipped target's `[package.metadata.binstall]` `pkg-url` archive is in `dist/` and holds the binary at `bin-dir`, catching a packaging rename that would send `cargo binstall` to a 404. Targets default to the workflow's seven.
-- `notes` writes a release's notes: the changelog section for the version, the commits since the previous tag (`git describe` and `git log`), and the install text in `--install`, if given.
+- Desktop app packaging and smoke tests (Rune bundles, codesign, ready receipts) and the attestation stay in rust-build: they are app-specific, not release tooling. `notes` writes a release's notes: the changelog section for the version, the commits since the previous tag (`git describe` and `git log`), and the install text in `--install`, if given.
 - `init environments` creates (or completes) the `release` and `crates-io` environments with custom branch policies `branch main` and `tag v*`, keeping any reviewers and wait timer they have; it never replaces an environment that already has custom policies. `init first-publish` publishes the crates crates.io has never seen (a new version of one already there waits for the release; on a 429 it quotes when to run it again), then prints each crate's trusted-publisher page and the values to enter.
+- `package` stages `<prefix>-<label>-<target>` (the executable and each `--file`, sorted by name so the archive's order is the same every machine) and makes the archive: `.tar.gz`, or `.zip` on a Windows target. It prints `archive=<path>`. `smoke` then checks that archive's SHA-256 against `--dist/SHA256SUMS`, unpacks it and runs its `--version`, which must print `<prefix> <version>`.
 - `release X.Y.Z [--date D] [--base main] [--package-manifest PATH]...` opens the release pull request: it refuses a dirty tree, an existing tag or branch, branches `release/vX.Y.Z` from the base, sets the version (`set-version`), refreshes the lockfiles (`cargo update --workspace --offline`), cuts the changelog (`changelog cut`, today UTC by default), commits `Release vX.Y.Z`, pushes, and opens the pull request whose body is that section. It prints `pr=<url>`.
 
 ## Exit codes
