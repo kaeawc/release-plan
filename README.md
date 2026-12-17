@@ -360,6 +360,8 @@ release-plan preflight error|warning         # the setup a release needs, checke
 release-plan brew --tag v0.4.0 --repo o/r --sums dist/SHA256SUMS --desc "…" --binary rb [--class RustBuild] [--out f.rb]
 release-plan binstall --manifest apps/rb/Cargo.toml --dist dist --label 0.4.0 [--targets …]
 release-plan notes --tag v0.4.0 [--rev <sha>] [--install install.md] [--changelog CHANGELOG.md]
+release-plan init environments        # release and crates-io, deployable only from main and v* tags
+release-plan init first-publish       # the crates crates.io has never seen, then the trusted-publisher steps
 ```
 
 - `license` reads root `Cargo.toml`'s `[workspace.package]` (or `[package]`) license, the one place it is chosen. `--brew` writes `license "MIT"`, or `license any_of: [...]` for a choice.
@@ -368,6 +370,7 @@ release-plan notes --tag v0.4.0 [--rev <sha>] [--install install.md] [--changelo
 - `brew` renders the Homebrew formula from a release's `SHA256SUMS`: the class defaults from the repository name and the homepage to its URL. Pushing it to a tap stays the workflow's.
 - `binstall` checks each shipped target's `[package.metadata.binstall]` `pkg-url` archive is in `dist/` and holds the binary at `bin-dir`, catching a packaging rename that would send `cargo binstall` to a 404. Targets default to the workflow's seven.
 - `notes` writes a release's notes: the changelog section for the version, the commits since the previous tag (`git describe` and `git log`), and the install text in `--install`, if given.
+- `init environments` creates (or completes) the `release` and `crates-io` environments with custom branch policies `branch main` and `tag v*`, keeping any reviewers and wait timer they have; it never replaces an environment that already has custom policies. `init first-publish` publishes the crates crates.io has never seen (a new version of one already there waits for the release; on a 429 it quotes when to run it again), then prints each crate's trusted-publisher page and the values to enter.
 - `release X.Y.Z [--date D] [--base main] [--package-manifest PATH]...` opens the release pull request: it refuses a dirty tree, an existing tag or branch, branches `release/vX.Y.Z` from the base, sets the version (`set-version`), refreshes the lockfiles (`cargo update --workspace --offline`), cuts the changelog (`changelog cut`, today UTC by default), commits `Release vX.Y.Z`, pushes, and opens the pull request whose body is that section. It prints `pr=<url>`.
 
 ## Exit codes

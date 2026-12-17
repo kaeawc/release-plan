@@ -9,8 +9,8 @@ use clap::{Parser, Subcommand};
 use semver::Version;
 
 use release_plan::{
-    Changelog, Event, Policy, advance, apicommit, binstall, brew, bump, decide, fragments, gather, license, lock, manifest, notes, pick,
-    preflight, publish, release, scope,
+    Changelog, Event, Policy, advance, apicommit, binstall, brew, bump, decide, fragments, gather, init, license, lock, manifest, notes,
+    pick, preflight, publish, release, scope,
 };
 
 #[derive(Parser)]
@@ -255,6 +255,12 @@ enum Cmd {
         #[arg(long = "package-manifest", value_name = "PATH")]
         package_manifests: Vec<PathBuf>,
     },
+    /// The one-time release setup: the workflow environments (instead of clicking through Settings), and the first
+    /// crates.io publish (trusted publishing can't create a crate).
+    Init {
+        #[command(subcommand)]
+        action: InitCmd,
+    },
     /// The release setup checked before anything builds: unpublished crates (an error for a release) and missing
     /// environments (always a warning).
     Preflight {
@@ -297,6 +303,24 @@ enum Cmd {
         /// The changelog to take the version's section from; `CHANGELOG.md` when it is there.
         #[arg(long, value_name = "PATH")]
         changelog: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum InitCmd {
+    /// Create the `release` and `crates-io` environments, deployable only from `main` and `v*` tags, keeping any
+    /// reviewers and wait timer they have. Needs admin on the repository.
+    Environments {
+        /// The repository; `$GITHUB_REPOSITORY`, else `origin`.
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// The first crates.io publish: publish the crates crates.io has never seen (a new version of one already
+    /// there waits for the release), then print each crate's trusted-publisher page and the values to enter.
+    FirstPublish {
+        /// The sparse index to read, as `publish --index`.
+        #[arg(long = "index", value_name = "URL_OR_DIR", default_value = "https://index.crates.io")]
+        index: String,
     },
 }
 
@@ -502,6 +526,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             render_brew(root, &tag, &repo, &sums, &desc, homepage.as_deref(), &binary, class.as_deref(), label.as_deref(), out.as_deref())
         }
         Cmd::Release { version, date, base, package_manifests } => release_pr(root, &version, date.as_deref(), &base, &package_manifests),
+        Cmd::Init { action } => run_init(root, action),
         Cmd::Preflight { level, index } => run_preflight(root, &level, &index),
         Cmd::Binstall { manifest, dist, label, bin, targets } => check_binstall(root, &manifest, &dist, &label, bin.as_deref(), &targets),
         Cmd::Notes { tag, rev, install, changelog } => render_notes(root, &tag, rev.as_deref(), install.as_deref(), changelog.as_deref()),
@@ -561,6 +586,7 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
         | Cmd::Preflight { .. }
         | Cmd::Binstall { .. }
         | Cmd::Notes { .. }
+        | Cmd::Init { .. }
         | Cmd::Release { .. } => {
             unreachable!("`run` decides these")
         }
@@ -1449,6 +1475,103 @@ fn write_versions(root: &Path, version: &Version, others: &[PathBuf]) -> anyhow:
         }
     }
     Ok(())
+}
+
+/// `init environments` and `init first-publish`: the one-time release setup.
+fn run_init(root: &Path, action: InitCmd) -> anyhow::Result<ExitCode> {
+    match action {
+        InitCmd::Environments { repo } => {
+            let slug = match repo.as_deref() {
+                Some(repo) => gather::slug(repo).context("--repo")?,
+                None => repo_slug(root)?,
+            };
+            for environment in ["release", "crates-io"] {
+                let path = format!("repos/{slug}/environments/{environment}");
+                let current = gh(root, &["api", &path]).ok();
+                let body = init::environment_body(current.as_deref()).with_context(|| format!("read environment {environment}"))?;
+                if let Some(body) = body {
+                    gh_input(root, &["api", "--method", "PUT", &path, "--input", "-"], &body)
+                        .with_context(|| format!("write environment {environment}"))?;
+                }
+                let listed = gh(root, &["api", &format!("{path}/deployment-branch-policies")])?;
+                let listed: serde_json::Value = serde_json::from_str(&listed).context("read the branch policies")?;
+                let mut have: Vec<String> =
+                    listed.get("branch_policies").and_then(serde_json::Value::as_array).map_or_else(Vec::new, |list| {
+                        list.iter()
+                            .filter_map(|p| {
+                                Some(format!(
+                                    "{} {}",
+                                    p.get("type").and_then(serde_json::Value::as_str).unwrap_or("branch"),
+                                    p.get("name")?.as_str()?
+                                ))
+                            })
+                            .collect()
+                    });
+                for want in init::missing_policies(&have) {
+                    let (kind, name) = want.split_once(' ').unwrap_or((want.as_str(), ""));
+                    gh(
+                        root,
+                        &[
+                            "api",
+                            "--method",
+                            "POST",
+                            &format!("{path}/deployment-branch-policies"),
+                            "-f",
+                            &format!("type={kind}"),
+                            "-f",
+                            &format!("name={name}"),
+                        ],
+                    )
+                    .with_context(|| format!("add the `{want}` policy to {environment}"))?;
+                    have.push(want);
+                }
+                println!("{environment}: {}", have.join(", "));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        InitCmd::FirstPublish { index } => {
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            let crates = workspace_crates(root, &cargo)?;
+            let pending = pending_crates(root, &crates, &index)?;
+            let new = publish::unpublished(&pending);
+            let slug = std::env::var("GITHUB_REPOSITORY")
+                .ok()
+                .filter(|slug| !slug.trim().is_empty())
+                .map(|slug| gather::slug(&slug))
+                .transpose()?
+                .or_else(|| {
+                    gh(root, &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]).ok().map(|s| s.trim().to_owned())
+                })
+                .unwrap_or_else(|| "OWNER/REPO".to_owned());
+            if new.is_empty() {
+                println!("Every publishable crate is already on crates.io.");
+            } else {
+                println!("Never published ({}): {}", new.len(), new.join(" "));
+                if new.len() > 5 {
+                    println!("crates.io allows 5 new crates at once, then about 1 every 10 minutes. On a 429, wait");
+                    println!("until the time it names and run this again: published crates are skipped.");
+                }
+                let mut args: Vec<String> = vec!["publish".into(), "--locked".into()];
+                for name in &new {
+                    args.extend(["-p".into(), (*name).to_owned()]);
+                }
+                let out = run_cargo(root, &cargo, &args.iter().map(String::as_str).collect::<Vec<_>>())?;
+                print!("{}", String::from_utf8_lossy(&out.stdout));
+                eprint!("{}", String::from_utf8_lossy(&out.stderr));
+                if !out.status.success() {
+                    let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                    if let Some(when) = init::rate_limited(&log) {
+                        eprintln!("\nRate limited: {when}. Run this again then.");
+                    }
+                    bail!("cargo publish failed with {}", out.status);
+                }
+            }
+            let names: Vec<String> = crates.iter().map(|krate| krate.name.clone()).collect();
+            println!();
+            print!("{}", init::trusted_publishers(&slug, &names));
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 /// `release`: the release pull request, step by step, in the order the shell did it.
