@@ -349,6 +349,26 @@ log line — and revokes the token on every exit: a failed publish, and an inter
 exit 130, token revoked first). A mint crates.io refuses is exit 2 naming the trusted-publisher setting to check,
 and revokes nothing, there being no token yet.
 
+## Carrying a release out
+
+The steps around `release-plan`'s decision, so the decision and the steps are one program instead of fifteen shell scripts copied into every repository:
+
+```bash
+release-plan license [--brew]                 # the SPDX license, or the Homebrew formula's license line
+release-plan set-version 0.4.0-rc.1 [--package-manifest desktop/Cargo.toml]
+release-plan preflight error|warning         # the setup a release needs, checked before anything builds
+release-plan brew --tag v0.4.0 --repo o/r --sums dist/SHA256SUMS --desc "…" --binary rb [--class RustBuild] [--out f.rb]
+release-plan binstall --manifest apps/rb/Cargo.toml --dist dist --label 0.4.0 [--targets …]
+release-plan notes --tag v0.4.0 [--rev <sha>] [--install install.md] [--changelog CHANGELOG.md]
+```
+
+- `license` reads root `Cargo.toml`'s `[workspace.package]` (or `[package]`) license, the one place it is chosen. `--brew` writes `license "MIT"`, or `license any_of: [...]` for a choice.
+- `set-version` writes the version (a prerelease too, unlike the bump after a release) into `[workspace.package]` or `[package]`, pins every internal path dependency exactly `=VERSION`, and does the same in each `--package-manifest`. It checks its own work and fails naming what disagrees.
+- `preflight` fails (exit 1) at `error` for a publishable crate crates.io has never seen, and always warns for a missing `release` (or `crates-io`) environment: GitHub would create it without the deployment rules that keep it to `main` and `v*`. Secrets can't be read with the workflow token, so none are checked. `--index` as for `publish`.
+- `brew` renders the Homebrew formula from a release's `SHA256SUMS`: the class defaults from the repository name and the homepage to its URL. Pushing it to a tap stays the workflow's.
+- `binstall` checks each shipped target's `[package.metadata.binstall]` `pkg-url` archive is in `dist/` and holds the binary at `bin-dir`, catching a packaging rename that would send `cargo binstall` to a 404. Targets default to the workflow's seven.
+- `notes` writes a release's notes: the changelog section for the version, the commits since the previous tag (`git describe` and `git log`), and the install text in `--install`, if given.
+
 ## Exit codes
 
 | Code | Meaning |

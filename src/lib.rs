@@ -44,17 +44,26 @@
 pub mod advance;
 #[cfg(feature = "cli")]
 pub mod apicommit;
+#[cfg(feature = "cli")]
+pub mod binstall;
+#[cfg(feature = "cli")]
+pub mod brew;
 pub mod bump;
 mod changelog;
 mod decide;
 pub mod fragments;
 #[cfg(feature = "cli")]
 pub mod gather;
+pub mod license;
 pub mod lock;
 pub mod manifest;
 #[cfg(test)]
 mod model;
+#[cfg(feature = "cli")]
+pub mod notes;
 pub mod pick;
+#[cfg(feature = "cli")]
+pub mod preflight;
 #[cfg(feature = "cli")]
 pub mod publish;
 pub mod scope;

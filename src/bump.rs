@@ -134,6 +134,92 @@ pub fn manifest(text: &str, version: &Version) -> Result<String, Error> {
     Ok(out)
 }
 
+/// `Cargo.toml` with its version (`workspace.package.version` or `package.version`) set to `version`, and every
+/// internal path dependency in `[workspace.dependencies]` pinned to exactly `=<version>` (crates.io resolves a
+/// published crate's siblings by that pin). Unlike [`manifest`], `version` may be a prerelease: this is the
+/// version a release PR sets, before anything is released.
+///
+/// # Errors
+///
+/// When the manifest can't be read, a version can't be written on its own line, or a path dependency has no
+/// `version` pin to raise.
+pub fn set_version(text: &str, version: &Version) -> Result<String, Error> {
+    let parsed = manifest::parse_at_most(text, usize::MAX)?;
+    let exact = format!("={version}");
+    let internal = internal_dependencies(&parsed);
+    let mut table = None;
+    let mut out = String::with_capacity(text.len() + 8);
+    for line in text.split_inclusive('\n') {
+        let mut edited = None;
+        if let Some(name) = header(line) {
+            table = Some(name);
+        } else if let Some(current) = table.as_deref() {
+            if matches!(current, "package" | "workspace.package") {
+                if line.split_once('=').is_some_and(|(key, _)| key.trim() == "version") {
+                    edited = set_value(line, "version", None, &version.to_string());
+                }
+            } else if current == "workspace.dependencies" {
+                if let Some(key) = line_key(line)
+                    && let Some(pin) = internal.get(&key)
+                {
+                    edited = pin
+                        .as_deref()
+                        .and_then(|pin| replace_version_literal(line, pin, &exact))
+                        .or_else(|| replace_version_literal(line, "", &exact).filter(|_| pin.is_none()));
+                }
+            } else if let Some(dep) = current.strip_prefix("workspace.dependencies.")
+                && internal.contains_key(dep)
+            {
+                edited = set_value(line, "version", None, &exact);
+            }
+        }
+        out.push_str(edited.as_deref().unwrap_or(line));
+    }
+    let problems = version_problems(&out, version);
+    if !problems.is_empty() {
+        return Err(Error(problems.join("\n")));
+    }
+    Ok(out)
+}
+
+/// The internal path dependencies of a parsed manifest, by name: their `version` requirement, `None` when they
+/// have none.
+fn internal_dependencies(table: &toml::Table) -> BTreeMap<String, Option<String>> {
+    let mut internal = BTreeMap::new();
+    if let Some(deps) = table.get("workspace").and_then(|w| w.get("dependencies")).and_then(Value::as_table) {
+        for (name, dep) in deps {
+            if dep.get("path").is_some() {
+                internal.insert(name.clone(), dep.get("version").and_then(Value::as_str).map(str::to_owned));
+            }
+        }
+    }
+    internal
+}
+
+/// Every way `text` disagrees with `version`, as `set-version` checks its own work: the workspace (or package)
+/// version, and each internal path dependency's exact `=<version>` pin.
+pub fn version_problems(text: &str, version: &Version) -> Vec<String> {
+    let mut problems = Vec::new();
+    match manifest::version(text) {
+        Ok(found) if found == *version => {}
+        Ok(found) => problems.push(format!("Cargo.toml has version {found}, not {version}")),
+        Err(e) => problems.push(format!("Cargo.toml: {e}")),
+    }
+    let exact = format!("={version}");
+    match manifest::parse_at_most(text, usize::MAX) {
+        Ok(table) => {
+            for (name, pin) in internal_dependencies(&table) {
+                if pin.as_deref() != Some(exact.as_str()) {
+                    let got = pin.as_deref().unwrap_or("none");
+                    problems.push(format!("{name}: internal dependency needs version = \"{exact}\" (got {got:?})"));
+                }
+            }
+        }
+        Err(e) => problems.push(format!("Cargo.toml: {e}")),
+    }
+    problems
+}
+
 /// `Cargo.lock` with the version of `name`'s own entry (no `source`) set to `version`.
 ///
 /// # Errors
