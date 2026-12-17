@@ -12,6 +12,10 @@ Decides what a push, tag or pull request would release, before anything builds.
 - `src/manifest.rs`: versions in `Cargo.toml`.
 - `src/advance.rs`: the branch kept at the newest green commit, fast-forward only (never backwards, never
   rewriting). No git.
+- `src/license.rs`: the SPDX license from the manifest, and its Homebrew line. No files.
+- `src/brew.rs`, `src/binstall.rs`, `src/preflight.rs`, `src/notes.rs` (only with `cli`): the Homebrew formula, the
+  binstall metadata check, the release setup check, and the release notes text. No I/O; `main.rs` runs the tools
+  and reads the files.
 - `src/lock.rs`, `src/pick.rs`, `src/bump.rs`, `src/scope.rs`: the release from green, each a decision from facts and
   text. `src/model.rs` drives `lock` and `pick` through random sequences against the invariants (tests only).
 - `src/gather.rs` (only with the `cli` feature): the GitHub API's answers `gather` reads, as the facts `lock` and

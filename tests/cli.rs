@@ -1135,7 +1135,7 @@ fn fake_gh(root: &Path) -> PathBuf {
         *\"pr list\"*) if [ -f \"$fx/prlist.json\" ]; then cat \"$fx/prlist.json\"; else echo '[]'; fi ;;\n\
         *\"pr edit\"*) printf '%s' \"$*\" > \"$fx/pr-edit.txt\" ;;\n\
         *\"pr create\"*) printf '%s' \"$*\" > \"$fx/pr-create.txt\"; show prcreate.txt ;;\n\
-        *actions/workflows/ci.yml/runs*) sha=$(printf %s \"$*\" | sed -n 's/.*head_sha=\\([0-9a-f]*\\).*/\\1/p'); n=$(cat \"$fx/verdict-count-$sha\" 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"$fx/verdict-count-$sha\"; if [ -f \"$fx/verdict-$sha-$n.json\" ]; then show \"verdict-$sha-$n.json\"; else show \"verdict-$sha.json\"; fi ;;\n\
+        *actions/workflows/ci.yml/runs*) sha=$(printf %s \"$*\" | sed -n 's/.*head_sha=\\([0-9a-f]*\\).*/\\1/p'); n=$(cat \"$fx/verdict-count-$sha\" 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"$fx/verdict-count-$sha\"; if [ -f \"$fx/verdict-$sha-$n.json\" ]; then show \"verdict-$sha-$n.json\"; else show \"verdict-$sha.json\"; fi ;;\n        *environments/*) if [ -f \"$fx/env-404\" ]; then echo 'gh api: HTTP 404: Not Found (https://api.github.com)' >&2; exit 1; else cat \"$fx/environment.json\" 2>/dev/null || echo '{}'; fi ;;\n\
         *actions/runs/*) show run.json ;;\n\
         *contents/Cargo.toml*) show cargo.toml ;;\n\
         *git/tags/*) show tagobj.json ;;\n\
@@ -1543,6 +1543,120 @@ fn changelog_need_is_satisfied_by_an_entry_a_label_dependabot_or_the_body() {
     );
 }
 
+/// The release helpers: license, set-version, brew and notes, on the binary.
+#[cfg(unix)]
+#[test]
+fn the_release_helpers_answer_from_the_tree() {
+    let root = tool("carry", "0.4.0", "0.3.0");
+    let manifest = "[workspace]\nmembers = [\"crates/*\"]\n[workspace.package]\nversion = \"0.4.0\"\nlicense = \"MIT OR Apache-2.0\"\n[workspace.dependencies]\ninner = { path = \"crates/inner\", version = \"=0.4.0\" }\nserde = { version = \"1\" }\n";
+    std::fs::write(root.join("Cargo.toml"), manifest).expect("write");
+    std::fs::create_dir_all(root.join("crates/inner")).expect("mkdir");
+    std::fs::write(root.join("crates/inner/Cargo.toml"), "[package]\nname = \"inner\"\nversion.workspace = true\n").expect("write");
+    std::fs::write(root.join("desktop.toml"), "[package]\nname = \"d\"\nversion = \"0.4.0\"\n").expect("write");
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).expect("read");
+
+    assert_eq!(release_plan(&root, &["license"]), (Some(0), "MIT OR Apache-2.0\n".into()));
+    assert_eq!(release_plan(&root, &["license", "--brew"]), (Some(0), "license any_of: [\"MIT\", \"Apache-2.0\"]\n".into()));
+
+    // A prerelease is set too, unlike the bump after a release, and every internal pin follows it.
+    assert_eq!(release_plan(&root, &["set-version", "0.5.0-rc.1", "--package-manifest", "desktop.toml"]), (Some(0), String::new()));
+    let moved = read("Cargo.toml");
+    assert!(moved.contains("version = \"0.5.0-rc.1\"") && moved.contains("version = \"=0.5.0-rc.1\""), "{moved}");
+    assert!(moved.contains("serde = { version = \"1\" }"), "an outside dependency stays: {moved}");
+    assert!(read("desktop.toml").contains("version = \"0.5.0-rc.1\""));
+    // A path dependency with no pin is refused, and nothing is written.
+    std::fs::write(root.join("Cargo.toml"), manifest.replace(", version = \"=0.4.0\"", "")).expect("write");
+    let (code, out) = release_plan(&root, &["set-version", "0.5.0"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(read("Cargo.toml").contains("version = \"0.4.0\""), "unchanged after the refusal");
+
+    // The formula: the class from the repository, its license from the manifest, its checksums from SHA256SUMS.
+    let sums = ["1", "2", "3", "4"]
+        .iter()
+        .zip(["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"])
+        .map(|(digit, target)| format!("{}  my-tool-0.4.0-{target}.tar.gz", digit.repeat(64)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(root.join("SHA256SUMS"), format!("{sums}\n")).expect("write");
+    let (code, out) = release_plan(
+        &root,
+        &["brew", "--tag", "v0.4.0", "--repo", "example/my-tool", "--sums", "SHA256SUMS", "--desc", "A tool", "--binary", "my-tool"],
+    );
+    assert_eq!(code, Some(0));
+    assert!(
+        out.contains("class MyTool < Formula")
+            && out.contains("homepage \"https://github.com/example/my-tool\"")
+            && out.contains("license any_of"),
+        "{out}"
+    );
+    assert!(out.contains(&format!("sha256 \"{}\"", "1".repeat(64))) && out.contains("bin.install \"my-tool\""), "{out}");
+
+    // The notes: the version's section, the commits since the previous tag, and the install text.
+    let notes = tool("carry-notes", "0.1.0", "0.0.1");
+    git(&notes, &["tag", "v0.1.0"]);
+    std::fs::write(
+        notes.join("CHANGELOG.md"),
+        "# Changelog\n\n## [0.2.0] - 2026-12-17\n\n### Added\n\n- a thing\n\n## [0.1.0] - 2026-01-01\n\n- first\n",
+    )
+    .expect("write");
+    std::fs::write(notes.join("install.md"), "## Install\n\nrun it\n").expect("write");
+    std::fs::write(notes.join("src/main.rs"), "fn main() { println!(); }\n").expect("write");
+    git(&notes, &["add", "-A"]);
+    git(&notes, &["commit", "-qm", "Add a thing"]);
+    let (code, out) = release_plan(&notes, &["notes", "--tag", "v0.2.0", "--rev", "HEAD", "--install", "install.md"]);
+    assert_eq!(code, Some(0));
+    assert!(out.starts_with("### Added\n\n- a thing\n\n## Changes since v0.1.0\n\n"), "{out}");
+    assert!(out.contains("- Add a thing (") && out.ends_with("## Install\n\nrun it\n"), "{out}");
+}
+
+/// `preflight` names unpublished crates as an error for a release and a warning for a dry run, and a missing
+/// environment always as a warning.
+#[cfg(unix)]
+#[test]
+fn preflight_checks_the_release_setup() {
+    let root = repo("preflight");
+    git(&root, &["remote", "add", "origin", "https://github.com/example/repo.git"]);
+    let bin = fake_gh(&root);
+    let path = PathBuf::from(format!("{}:/usr/bin:/bin", bin.display()));
+    let fx = root.join("fake-gh");
+    let cargo = fake_cargo(&root);
+    std::fs::write(
+        root.join("fake-cargo/metadata.json"),
+        r#"{"packages":[{"id":"a","name":"alpha","version":"0.2.0","publish":null}],"workspace_members":["a"]}"#,
+    )
+    .expect("write");
+    let index = root.join("fake-index");
+    std::fs::create_dir_all(index.join("al/ph")).expect("mkdir");
+    let envs = [("CARGO", cargo.to_str().expect("cargo path"))];
+    let run = |args: &[&str]| release_plan_with_path(&root, args, &path, &envs);
+    let index_arg = index.to_str().expect("index path");
+    std::fs::write(fx.join("environment.json"), "{}").expect("write");
+
+    // Never published: an error for a release, a warning for a dry run.
+    let (code, out, _) = run(&["preflight", "error", "--index", index_arg]);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("::error::crates never published: alpha - "), "{out}");
+    let (code, out, _) = run(&["preflight", "warning", "--index", index_arg]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("::warning::crates never published: alpha"), "{out}");
+
+    // Published, environments present: all is well.
+    std::fs::write(index.join("al/ph/alpha"), "{\"name\":\"alpha\",\"vers\":\"0.1.0\"}\n").expect("write");
+    let (code, out, _) = run(&["preflight", "error", "--index", index_arg]);
+    assert_eq!(code, Some(0));
+    assert_eq!(out, "release setup: ok (release crates-io; every publishable crate is on crates.io)\n");
+
+    // A missing environment is a warning, and never fails the run.
+    std::fs::write(fx.join("env-404"), "").expect("write");
+    let (code, out, _) = run(&["preflight", "error", "--index", index_arg]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("::warning::environment 'release' is missing"), "{out}");
+    assert!(out.contains("::warning::environment 'crates-io' is missing"), "{out}");
+
+    // Not error or warning is a usage error.
+    assert_eq!(run(&["preflight", "loud", "--index", index_arg]).0, Some(2));
+}
+
 /// `advance` keeps a branch at C, fast-forward only, against a real origin.
 #[test]
 fn advance_moves_a_branch_forward_only() {
@@ -1632,6 +1746,12 @@ fn the_commands_are_listed() {
         "gather",
         "publish",
         "publish-crate",
+        "license",
+        "set-version",
+        "brew",
+        "preflight",
+        "binstall",
+        "notes",
         "help",
     ];
     assert_eq!(commands(&["--help"]), top);

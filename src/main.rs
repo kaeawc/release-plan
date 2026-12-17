@@ -8,7 +8,10 @@ use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 use semver::Version;
 
-use release_plan::{Changelog, Event, Policy, advance, apicommit, bump, decide, fragments, gather, lock, manifest, pick, publish, scope};
+use release_plan::{
+    Changelog, Event, Policy, advance, apicommit, binstall, brew, bump, decide, fragments, gather, license, lock, manifest, notes, pick,
+    preflight, publish, scope,
+};
 
 #[derive(Parser)]
 #[command(
@@ -192,6 +195,94 @@ enum Cmd {
         /// `$ACTIONS_ID_TOKEN_REQUEST_TOKEN`, never a flag, so neither secret is in a process list.
         #[arg(long = "token-url", value_name = "URL")]
         token_url: Option<String>,
+    },
+    /// The project's license, from root Cargo.toml's [workspace.package] or [package]: the SPDX expression, or with
+    /// `--brew` the Homebrew formula's license line.
+    License {
+        #[arg(long)]
+        brew: bool,
+    },
+    /// Set a release version in the manifests: [workspace.package] version (or [package] version), every internal
+    /// path dependency pinned exactly `=VERSION`, and with `--package-manifest` each of those too. Accepts a
+    /// prerelease, unlike the bump after a release.
+    SetVersion {
+        version: semver::Version,
+        /// Another manifest to set the [package] version in, such as desktop/Cargo.toml. Repeatable.
+        #[arg(long = "package-manifest", value_name = "PATH")]
+        package_manifests: Vec<PathBuf>,
+    },
+    /// Render the Homebrew formula from a release's SHA256SUMS.
+    Brew {
+        /// The release tag, `v1.2.3`; its version and URLs come from it.
+        #[arg(long)]
+        tag: String,
+        /// The repository, `owner/name`.
+        #[arg(long)]
+        repo: String,
+        /// The SHA256SUMS file to read the archives' checksums from.
+        #[arg(long, value_name = "PATH")]
+        sums: PathBuf,
+        /// One line about the tool, for `desc`.
+        #[arg(long)]
+        desc: String,
+        /// The formula's homepage; the repository's when unset.
+        #[arg(long)]
+        homepage: Option<String>,
+        /// The binary the formula installs.
+        #[arg(long)]
+        binary: String,
+        /// The Ruby class; made from the repository name when unset.
+        #[arg(long)]
+        class: Option<String>,
+        /// The archive label when it differs from the version (a dev build).
+        #[arg(long)]
+        label: Option<String>,
+        /// Write the formula here instead of stdout.
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+    },
+    /// The release setup checked before anything builds: unpublished crates (an error for a release) and missing
+    /// environments (always a warning).
+    Preflight {
+        /// `error` for a release, `warning` for a dry run.
+        level: String,
+        /// The sparse index to read, as `publish --index`.
+        #[arg(long = "index", value_name = "URL_OR_DIR", default_value = "https://index.crates.io")]
+        index: String,
+    },
+    /// Check the `cargo binstall` metadata against a release's archives: each target's pkg-url archive is in dist,
+    /// and holds the binary at bin-dir.
+    Binstall {
+        /// The manifest with [package.metadata.binstall].
+        #[arg(long, value_name = "PATH")]
+        manifest: PathBuf,
+        /// The directory of packaged archives.
+        #[arg(long, value_name = "PATH")]
+        dist: PathBuf,
+        /// The archive label, the release's version.
+        #[arg(long)]
+        label: String,
+        /// The binary's name; the manifest's package name when unset.
+        #[arg(long)]
+        bin: Option<String>,
+        /// A shipped target. Repeatable; the workflow's seven when none is given.
+        #[arg(long)]
+        targets: Vec<String>,
+    },
+    /// Release notes: the changelog section, the commits since the previous tag, and the install text given.
+    Notes {
+        /// The release tag, `v1.2.3`.
+        #[arg(long)]
+        tag: String,
+        /// The commit the notes are for; the tag when unset (a release PR's tag exists only once published).
+        #[arg(long)]
+        rev: Option<String>,
+        /// A file holding the install and verify text to append.
+        #[arg(long, value_name = "PATH")]
+        install: Option<PathBuf>,
+        /// The changelog to take the version's section from; `CHANGELOG.md` when it is there.
+        #[arg(long, value_name = "PATH")]
+        changelog: Option<PathBuf>,
     },
 }
 
@@ -391,6 +482,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Gather { action } => gather_facts(root, action),
         Cmd::Publish { action, index } => publish_command(root, action, &index),
         Cmd::PublishCrate { name, version, api, token_url } => publish_crate(root, &name, &version, &api, token_url.as_deref()),
+        Cmd::License { brew } => show_license(root, brew),
+        Cmd::SetVersion { version, package_manifests } => set_version(root, &version, &package_manifests),
+        Cmd::Brew { tag, repo, sums, desc, homepage, binary, class, label, out } => {
+            render_brew(root, &tag, &repo, &sums, &desc, homepage.as_deref(), &binary, class.as_deref(), label.as_deref(), out.as_deref())
+        }
+        Cmd::Preflight { level, index } => run_preflight(root, &level, &index),
+        Cmd::Binstall { manifest, dist, label, bin, targets } => check_binstall(root, &manifest, &dist, &label, bin.as_deref(), &targets),
+        Cmd::Notes { tag, rev, install, changelog } => render_notes(root, &tag, rev.as_deref(), install.as_deref(), changelog.as_deref()),
         command => release_event(root, command),
     }
 }
@@ -440,7 +539,13 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
         | Cmd::Changelog { .. }
         | Cmd::Gather { .. }
         | Cmd::Publish { .. }
-        | Cmd::PublishCrate { .. } => {
+        | Cmd::PublishCrate { .. }
+        | Cmd::License { .. }
+        | Cmd::SetVersion { .. }
+        | Cmd::Brew { .. }
+        | Cmd::Preflight { .. }
+        | Cmd::Binstall { .. }
+        | Cmd::Notes { .. } => {
             unreachable!("`run` decides these")
         }
     };
@@ -937,11 +1042,7 @@ fn gh_checked(out: std::process::Output, args: &[&str]) -> anyhow::Result<String
 /// unpublished — and a 404 is the one fact that reads as "not there".
 fn publish_command(root: &Path, action: PublishCmd, index: &str) -> anyhow::Result<ExitCode> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let manifest = root.join("Cargo.toml");
-    let out = run_cargo(root, &cargo, &["metadata", "--no-deps", "--format-version", "1", "--manifest-path", &manifest.to_string_lossy()])
-        .context("read the workspace with cargo metadata")?;
-    ensure!(out.status.success(), "cargo metadata: {}", String::from_utf8_lossy(&out.stderr).trim());
-    let crates = publish::metadata(&String::from_utf8_lossy(&out.stdout)).context("cargo metadata")?;
+    let crates = workspace_crates(root, &cargo)?;
     let print = |krate: &publish::Crate| println!("{} {}", krate.name, krate.version);
     match action {
         PublishCmd::List => crates.iter().for_each(print),
@@ -1026,6 +1127,15 @@ fn publish_command(root: &Path, action: PublishCmd, index: &str) -> anyhow::Resu
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The workspace's publishable crates, from `cargo metadata` run in `root`.
+fn workspace_crates(root: &Path, cargo: &str) -> anyhow::Result<Vec<publish::Crate>> {
+    let manifest = root.join("Cargo.toml");
+    let out = run_cargo(root, cargo, &["metadata", "--no-deps", "--format-version", "1", "--manifest-path", &manifest.to_string_lossy()])
+        .context("read the workspace with cargo metadata")?;
+    ensure!(out.status.success(), "cargo metadata: {}", String::from_utf8_lossy(&out.stderr).trim());
+    publish::metadata(&String::from_utf8_lossy(&out.stdout)).context("cargo metadata")
 }
 
 /// Each publishable crate with the versions the index has of it.
@@ -1292,6 +1402,175 @@ fn default_branch(root: &Path) -> String {
         }
     }
     "main".to_owned()
+}
+
+/// `license`: the SPDX expression, or the Homebrew formula's license line.
+fn show_license(root: &Path, brew: bool) -> anyhow::Result<ExitCode> {
+    let spdx = license::spdx(&read(&root.join("Cargo.toml"))?).context("Cargo.toml")?;
+    if brew {
+        println!("{}", license::brew_line(&spdx));
+    } else {
+        println!("{spdx}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `set-version`: the manifests, rewritten and checked.
+fn set_version(root: &Path, version: &Version, others: &[PathBuf]) -> anyhow::Result<ExitCode> {
+    let paths = std::iter::once(PathBuf::from("Cargo.toml")).chain(others.iter().cloned());
+    for path in paths {
+        let full = root.join(&path);
+        let text = read(&full)?;
+        let new = bump::set_version(&text, version).with_context(|| format!("{}", path.display()))?;
+        if new != text {
+            std::fs::write(&full, new).with_context(|| format!("write {}", path.display()))?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `brew`: render the formula from a release's checksums, and the manifest's license.
+#[expect(clippy::too_many_arguments, reason = "each is a flag the formula needs")]
+fn render_brew(
+    root: &Path,
+    tag: &str,
+    repo: &str,
+    sums: &Path,
+    desc: &str,
+    homepage: Option<&str>,
+    binary: &str,
+    class: Option<&str>,
+    label: Option<&str>,
+    out: Option<&Path>,
+) -> anyhow::Result<ExitCode> {
+    let version = tag.strip_prefix('v').context("--tag is vX.Y.Z")?;
+    let sums = read(&root.join(sums))?;
+    let spdx = license::spdx(&read(&root.join("Cargo.toml"))?).context("Cargo.toml")?;
+    let license_line = license::brew_line(&spdx);
+    let class = class.map_or_else(|| brew::class_name(repo), str::to_owned);
+    let homepage = homepage.map_or_else(|| format!("https://github.com/{repo}"), str::to_owned);
+    let formula = brew::formula(
+        &brew::Formula { version, label, repo, desc, homepage: &homepage, class: &class, binary, license: &license_line },
+        &sums,
+    )?;
+    match out {
+        Some(path) => std::fs::write(root.join(path), formula).with_context(|| format!("write {}", path.display()))?,
+        None => print!("{formula}"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `preflight`: the setup a release needs, from crates.io and GitHub.
+fn run_preflight(root: &Path, level: &str, index: &str) -> anyhow::Result<ExitCode> {
+    let level = match level {
+        "error" => preflight::Level::Error,
+        "warning" => preflight::Level::Warning,
+        other => bail!("`{other}` isn't error or warning: usage: preflight error|warning"),
+    };
+    let slug = repo_slug(root)?;
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let crates = workspace_crates(root, &cargo)?;
+    let publishable: Vec<String> = crates.iter().map(|krate| krate.name.clone()).collect();
+    let pending = pending_crates(root, &crates, index)?;
+    let unpublished: Vec<String> = publish::unpublished(&pending).iter().map(|n| (*n).to_owned()).collect();
+    let mut environments = vec![("release".to_owned(), environment(root, &slug, "release"))];
+    if !crates.is_empty() {
+        environments.push(("crates-io".to_owned(), environment(root, &slug, "crates-io")));
+    }
+    let answer =
+        preflight::decide(level, &preflight::Facts { publishable: &publishable, unpublished: &unpublished, environments: &environments });
+    for line in &answer.lines {
+        println!("{line}");
+    }
+    if let Some(ok) = &answer.ok {
+        println!("{ok}");
+    }
+    Ok(if answer.failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
+}
+
+/// One environment, as GitHub answers for it: present, missing (a 404), or unreadable for another reason.
+fn environment(root: &Path, slug: &str, name: &str) -> preflight::Environment {
+    match gh(root, &["api", &format!("repos/{slug}/environments/{name}")]) {
+        Ok(_) => preflight::Environment::Present,
+        Err(e) => {
+            let why = format!("{e:#}");
+            if why.contains("HTTP 404") { preflight::Environment::Missing } else { preflight::Environment::Unreadable(why) }
+        }
+    }
+}
+
+/// `binstall`: the metadata against the archives in `dist`.
+fn check_binstall(
+    root: &Path,
+    manifest_path: &Path,
+    dist: &Path,
+    label: &str,
+    bin: Option<&str>,
+    targets: &[String],
+) -> anyhow::Result<ExitCode> {
+    let text = read(&root.join(manifest_path))?;
+    let bin = match bin {
+        Some(bin) => bin.to_owned(),
+        None => manifest::name(&text)?.context("the manifest has no [package] name: pass --bin")?,
+    };
+    let default = [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+    ];
+    let targets: Vec<&str> = if targets.is_empty() { default.to_vec() } else { targets.iter().map(String::as_str).collect() };
+    let plan = binstall::plan(&text, label, &targets, &bin).with_context(|| format!("{}", manifest_path.display()))?;
+    let dir = root.join(dist);
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+        if entry.file_type().with_context(|| format!("read {}", entry.path().display()))?.is_file() {
+            files.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    let checked = binstall::check(&plan, &files, |file| archive_entries(&dir.join(file)).map_err(|e| format!("{e:#}")));
+    for line in &checked.lines {
+        println!("{line}");
+    }
+    for problem in &checked.problems {
+        eprintln!("{problem}");
+    }
+    Ok(if checked.problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+/// The entries of a `.tar.gz` (`tar -tzf`) or `.zip` (`unzip -Z1`), as the shell listed them.
+fn archive_entries(path: &Path) -> anyhow::Result<Vec<String>> {
+    let out = if path.extension().is_some_and(|e| e == "zip") {
+        Command::new("unzip").arg("-Z1").arg(path).output()
+    } else {
+        Command::new("tar").arg("-tzf").arg(path).output()
+    }
+    .with_context(|| format!("can't list {}", path.display()))?;
+    if !out.status.success() {
+        bail!("can't list {}: {}", path.display(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect())
+}
+
+/// `notes`: the changelog section, the commits since the previous tag, and the install text given.
+fn render_notes(root: &Path, tag: &str, rev: Option<&str>, install: Option<&Path>, changelog: Option<&Path>) -> anyhow::Result<ExitCode> {
+    let version = tag.strip_prefix('v').context("--tag is vX.Y.Z")?;
+    let rev = rev.unwrap_or(tag);
+    let prev =
+        git(root, &["describe", "--tags", "--abbrev=0", "--match", "v*", &format!("{rev}^")]).ok().map(|text| text.trim().to_owned());
+    let range = prev.as_ref().map_or_else(|| rev.to_owned(), |prev| format!("{prev}..{rev}"));
+    let log = git(root, &["log", "--no-merges", "--format=%h%x09%s", &range])?;
+    let commits: Vec<(String, String)> =
+        log.lines().filter_map(|line| line.split_once('\t')).map(|(short, subject)| (short.to_owned(), subject.to_owned())).collect();
+    let changelog = changelog.map_or_else(|| PathBuf::from("CHANGELOG.md"), Path::to_path_buf);
+    let section = read_if_there(&root.join(&changelog))?.map_or_else(String::new, |text| fragments::section(&text, version));
+    let install = install.map(|path| read(&root.join(path))).transpose()?;
+    print!("{}", notes::render(&notes::Notes { section: &section, prev: prev.as_deref(), commits: &commits, install: install.as_deref() }));
+    Ok(ExitCode::SUCCESS)
 }
 
 fn stdin_text() -> anyhow::Result<String> {
