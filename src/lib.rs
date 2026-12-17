@@ -66,6 +66,8 @@ pub mod pick;
 pub mod preflight;
 #[cfg(feature = "cli")]
 pub mod publish;
+#[cfg(feature = "cli")]
+pub mod release;
 pub mod scope;
 
 pub use decide::{Changelog, Decision, Event, Mode, Policy, decide};

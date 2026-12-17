@@ -10,7 +10,7 @@ use semver::Version;
 
 use release_plan::{
     Changelog, Event, Policy, advance, apicommit, binstall, brew, bump, decide, fragments, gather, license, lock, manifest, notes, pick,
-    preflight, publish, scope,
+    preflight, publish, release, scope,
 };
 
 #[derive(Parser)]
@@ -240,6 +240,20 @@ enum Cmd {
         /// Write the formula here instead of stdout.
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,
+    },
+    /// Open the release pull request: branch `release/vX.Y.Z` from `--base`, set the version, refresh the lockfile,
+    /// cut the changelog, commit, push and open the pull request whose body is that changelog section.
+    Release {
+        version: semver::Version,
+        /// YYYY-MM-DD for the changelog section; today, UTC, when unset.
+        #[arg(long)]
+        date: Option<String>,
+        /// The branch the pull request opens against, and the release branch starts from.
+        #[arg(long, default_value = "main")]
+        base: String,
+        /// A manifest whose [package] version moves with the release, such as desktop/Cargo.toml. Repeatable.
+        #[arg(long = "package-manifest", value_name = "PATH")]
+        package_manifests: Vec<PathBuf>,
     },
     /// The release setup checked before anything builds: unpublished crates (an error for a release) and missing
     /// environments (always a warning).
@@ -487,6 +501,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Brew { tag, repo, sums, desc, homepage, binary, class, label, out } => {
             render_brew(root, &tag, &repo, &sums, &desc, homepage.as_deref(), &binary, class.as_deref(), label.as_deref(), out.as_deref())
         }
+        Cmd::Release { version, date, base, package_manifests } => release_pr(root, &version, date.as_deref(), &base, &package_manifests),
         Cmd::Preflight { level, index } => run_preflight(root, &level, &index),
         Cmd::Binstall { manifest, dist, label, bin, targets } => check_binstall(root, &manifest, &dist, &label, bin.as_deref(), &targets),
         Cmd::Notes { tag, rev, install, changelog } => render_notes(root, &tag, rev.as_deref(), install.as_deref(), changelog.as_deref()),
@@ -545,7 +560,8 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
         | Cmd::Brew { .. }
         | Cmd::Preflight { .. }
         | Cmd::Binstall { .. }
-        | Cmd::Notes { .. } => {
+        | Cmd::Notes { .. }
+        | Cmd::Release { .. } => {
             unreachable!("`run` decides these")
         }
     };
@@ -1417,6 +1433,12 @@ fn show_license(root: &Path, brew: bool) -> anyhow::Result<ExitCode> {
 
 /// `set-version`: the manifests, rewritten and checked.
 fn set_version(root: &Path, version: &Version, others: &[PathBuf]) -> anyhow::Result<ExitCode> {
+    write_versions(root, version, others)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Writes `version` into root `Cargo.toml` and each of `others`, only the files that change.
+fn write_versions(root: &Path, version: &Version, others: &[PathBuf]) -> anyhow::Result<()> {
     let paths = std::iter::once(PathBuf::from("Cargo.toml")).chain(others.iter().cloned());
     for path in paths {
         let full = root.join(&path);
@@ -1426,7 +1448,76 @@ fn set_version(root: &Path, version: &Version, others: &[PathBuf]) -> anyhow::Re
             std::fs::write(&full, new).with_context(|| format!("write {}", path.display()))?;
         }
     }
+    Ok(())
+}
+
+/// `release`: the release pull request, step by step, in the order the shell did it.
+fn release_pr(root: &Path, version: &Version, date: Option<&str>, base: &str, package_manifests: &[PathBuf]) -> anyhow::Result<ExitCode> {
+    ensure!(release::clean(&git(root, &["status", "--porcelain"])?), "working tree is not clean");
+    git(root, &["fetch", "--quiet", "origin", base, "--tags"])?;
+    let tag = format!("v{version}");
+    let tag_ref = format!("refs/tags/{tag}");
+    let branch = format!("release/v{version}");
+    let tag_exists = git(root, &["rev-parse", "-q", "--verify", &tag_ref]).is_ok()
+        || !git(root, &["ls-remote", "--tags", "origin", &tag_ref])?.trim().is_empty();
+    let branch_exists = !git(root, &["ls-remote", "--heads", "origin", &format!("refs/heads/{branch}")])?.trim().is_empty();
+    let plan = release::plan(version, tag_exists, branch_exists)?;
+    git(root, &["switch", "--quiet", "-c", &plan.branch, &format!("origin/{base}")])?;
+    write_versions(root, version, package_manifests)?;
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    // Refresh the lockfiles (workspace and path-crate versions) without upgrading anything.
+    cargo_run(root, &cargo, &["update".into(), "--workspace".into(), "--offline".into()], "cargo update")?;
+    for manifest in package_manifests {
+        let dir = manifest.parent().unwrap_or(Path::new("."));
+        cargo_run(
+            root,
+            &cargo,
+            &["metadata".into(), "--format-version".into(), "1".into(), "--manifest-path".into(), manifest.to_string_lossy().into_owned()],
+            &format!("cargo metadata for {}", dir.display()),
+        )?;
+    }
+    let date = date.map_or_else(today_utc, str::to_owned);
+    cut_changelog(root, version, &date)?;
+    let section = fragments::section(&read(&root.join("CHANGELOG.md"))?, &version.to_string());
+    let body = release::body(&section, &plan.tag);
+    git(root, &["commit", "-qam", &format!("Release {}", plan.tag)])?;
+    git(root, &["push", "-q", "-u", "origin", &plan.branch])?;
+    let pr =
+        gh(root, &["pr", "create", "--base", base, "--head", &plan.branch, "--title", &format!("Release {}", plan.tag), "--body", &body])?;
+    println!("pr={}", pr.trim());
     Ok(ExitCode::SUCCESS)
+}
+
+/// Today, UTC, as `YYYY-MM-DD`: the changelog section's date when none is given.
+fn today_utc() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{m:02}-{d:02}", if m <= 2 { y + 1 } else { y })
+}
+
+/// Folds `changelog.d/` and Unreleased into a new `## [<version>] - <date>` section, writes it, and deletes the
+/// fragments: what `changelog cut` does, shared with `release`.
+fn cut_changelog(root: &Path, version: &Version, date: &str) -> anyhow::Result<()> {
+    let path = root.join("CHANGELOG.md");
+    let text = read(&path)?;
+    let dir = fragment_dir(root)?.unwrap_or_default();
+    let new = fragments::cut(&text, &dir.fragments(), &dir.others(), version, date)?;
+    std::fs::write(&path, new).with_context(|| format!("write {}", path.display()))?;
+    for (name, _) in &dir.files {
+        let file = root.join("changelog.d").join(name);
+        std::fs::remove_file(&file).with_context(|| format!("delete {}", file.display()))?;
+    }
+    Ok(())
 }
 
 /// `brew`: render the formula from a release's checksums, and the manifest's license.
