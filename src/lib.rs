@@ -54,6 +54,8 @@ mod decide;
 pub mod fragments;
 #[cfg(feature = "cli")]
 pub mod gather;
+#[cfg(feature = "cli")]
+pub mod init;
 pub mod license;
 pub mod lock;
 pub mod manifest;

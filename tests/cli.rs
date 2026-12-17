@@ -1135,7 +1135,10 @@ fn fake_gh(root: &Path) -> PathBuf {
         *\"pr list\"*) if [ -f \"$fx/prlist.json\" ]; then cat \"$fx/prlist.json\"; else echo '[]'; fi ;;\n\
         *\"pr edit\"*) printf '%s' \"$*\" > \"$fx/pr-edit.txt\" ;;\n\
         *\"pr create\"*) printf '%s' \"$*\" > \"$fx/pr-create.txt\"; show prcreate.txt ;;\n\
-        *actions/workflows/ci.yml/runs*) sha=$(printf %s \"$*\" | sed -n 's/.*head_sha=\\([0-9a-f]*\\).*/\\1/p'); n=$(cat \"$fx/verdict-count-$sha\" 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"$fx/verdict-count-$sha\"; if [ -f \"$fx/verdict-$sha-$n.json\" ]; then show \"verdict-$sha-$n.json\"; else show \"verdict-$sha.json\"; fi ;;\n        *environments/*) if [ -f \"$fx/env-404\" ]; then echo 'gh api: HTTP 404: Not Found (https://api.github.com)' >&2; exit 1; else cat \"$fx/environment.json\" 2>/dev/null || echo '{}'; fi ;;\n\
+        *actions/workflows/ci.yml/runs*) sha=$(printf %s \"$*\" | sed -n 's/.*head_sha=\\([0-9a-f]*\\).*/\\1/p'); n=$(cat \"$fx/verdict-count-$sha\" 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"$fx/verdict-count-$sha\"; if [ -f \"$fx/verdict-$sha-$n.json\" ]; then show \"verdict-$sha-$n.json\"; else show \"verdict-$sha.json\"; fi ;;\n        *--method*PUT*environments*) echo '{}' ;;\n\
+        *--method*POST*deployment-branch-policies*) echo '{}' ;;\n\
+        *deployment-branch-policies*) show branch-policies.json ;;\n\
+        *environments/*) if [ -f \"$fx/env-404\" ]; then echo 'gh api: HTTP 404: Not Found (https://api.github.com)' >&2; exit 1; else cat \"$fx/environment.json\" 2>/dev/null || echo '{}'; fi ;;\n\
         *actions/runs/*) show run.json ;;\n\
         *contents/Cargo.toml*) show cargo.toml ;;\n\
         *git/tags/*) show tagobj.json ;;\n\
@@ -1609,6 +1612,78 @@ fn the_release_helpers_answer_from_the_tree() {
     assert!(out.contains("- Add a thing (") && out.ends_with("## Install\n\nrun it\n"), "{out}");
 }
 
+/// `init environments` keeps an environment's rules, turns on custom branch policies, and adds only the missing
+/// ones; `init first-publish` publishes only never-published crates and prints the trusted-publisher steps.
+#[cfg(unix)]
+#[test]
+fn init_sets_up_the_environments_and_the_first_publish() {
+    let root = repo("init");
+    git(&root, &["remote", "add", "origin", "https://github.com/example/repo.git"]);
+    let bin = fake_gh(&root);
+    let path = PathBuf::from(format!("{}:/usr/bin:/bin", bin.display()));
+    let fx = root.join("fake-gh");
+    let write = |name: &str, text: &str| std::fs::write(fx.join(name), text).expect("write fixture");
+    let run = |args: &[&str], envs: &[(&str, &str)]| release_plan_with_path(&root, args, &path, envs);
+    let calls = || std::fs::read_to_string(fx.join("calls.log")).unwrap_or_default();
+
+    // An environment with a wait timer and a reviewer, no custom policies, and only the `main` policy.
+    write(
+        "environment.json",
+        r#"{"protection_rules":[{"type":"wait_timer","wait_timer":5},{"type":"required_reviewers","prevent_self_review":true,"reviewers":[{"reviewer":{"type":"User","id":9}}]}],"deployment_branch_policy":{"custom_branch_policies":false}}"#,
+    );
+    write("branch-policies.json", r#"{"branch_policies":[{"type":"branch","name":"main"}]}"#);
+    // Pinned: Actions sets GITHUB_REPOSITORY, which would name this repository rather than the fixture's.
+    let (code, out, err) = run(&["init", "environments"], &[("GITHUB_REPOSITORY", "example/repo")]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "release: branch main, tag v*\ncrates-io: branch main, tag v*\n");
+    let put = std::fs::read_to_string(fx.join("body-repos_example_repo_environments_release.json")).expect("read PUT body");
+    assert!(put.contains("\"wait_timer\":5") && put.contains("\"prevent_self_review\":true") && put.contains("\"id\":9"), "{put}");
+    assert!(put.contains("\"custom_branch_policies\":true"), "{put}");
+    assert!(calls().contains("-f name=v*") && !calls().contains("-f name=main"), "only the missing policy is posted: {}", calls());
+
+    // Custom policies already: no PUT again (the PUT would replace its rules).
+    write("environment.json", r#"{"deployment_branch_policy":{"custom_branch_policies":true}}"#);
+    std::fs::remove_file(fx.join("body-repos_example_repo_environments_release.json")).expect("rm");
+    std::fs::write(fx.join("calls.log"), "").expect("clear");
+    let (code, _, err) = run(&["init", "environments"], &[("GITHUB_REPOSITORY", "example/repo")]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!fx.join("body-repos_example_repo_environments_release.json").exists(), "no PUT");
+    assert!(!calls().contains("--method PUT"), "{}", calls());
+
+    // The first crates.io publish: only the crates the index has never seen, then where to add each publisher.
+    let cargo = fake_cargo(&root);
+    write_publish_metadata(&root);
+    let index = root.join("fake-index");
+    for (path, vers) in [("al/ph/alpha", "0.2.0"), ("ga/mm/gamma", "0.3.0")] {
+        let file = index.join(path);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(file, format!("{{\"name\":\"x\",\"vers\":\"{vers}\"}}\n")).expect("write index");
+    }
+    let envs = [("CARGO", cargo.to_str().expect("cargo path")), ("GITHUB_REPOSITORY", "example/repo")];
+    let index = index.to_str().expect("index path");
+    std::fs::write(root.join("fake-cargo/calls.log"), "").expect("clear");
+    let (code, out, err) = run(&["init", "first-publish", "--index", index], &envs);
+    assert_eq!(code, Some(0), "{err}");
+    let calls = std::fs::read_to_string(root.join("fake-cargo/calls.log")).expect("calls");
+    assert!(calls.contains("publish --locked -p zeta"), "only the never-published one: {calls}");
+    assert!(!calls.contains("-p alpha"), "{calls}");
+    assert!(out.contains("Never published (1): zeta"), "{out}");
+    assert!(out.contains("Repository owner: example   Repository name: repo"), "{out}");
+    assert!(out.contains("https://crates.io/crates/zeta/settings/new-trusted-publisher"), "{out}");
+    // Everything published: nothing to publish, the instructions still print.
+    std::fs::create_dir_all(index_root(&root).join("ze/ta")).expect("mkdir");
+    std::fs::write(index_root(&root).join("ze/ta/zeta"), "{\"name\":\"zeta\",\"vers\":\"0.6.0\"}\n").expect("write index");
+    let (code, out, _) = run(&["init", "first-publish", "--index", index], &envs);
+    assert_eq!(code, Some(0));
+    assert!(out.starts_with("Every publishable crate is already on crates.io."), "{out}");
+}
+
+/// The local index directory `init`'s test reads (`repo` is in `CARGO_TARGET_TMPDIR`).
+#[cfg(unix)]
+fn index_root(root: &Path) -> PathBuf {
+    root.join("fake-index")
+}
+
 /// `release` opens the release pull request: guard first, then the version, the changelog and the branch, against
 /// a real origin and a fake gh.
 #[cfg(unix)]
@@ -1826,6 +1901,7 @@ fn the_commands_are_listed() {
         "set-version",
         "brew",
         "release",
+        "init",
         "preflight",
         "binstall",
         "notes",
