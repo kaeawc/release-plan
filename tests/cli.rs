@@ -1632,7 +1632,8 @@ fn init_sets_up_the_environments_and_the_first_publish() {
         r#"{"protection_rules":[{"type":"wait_timer","wait_timer":5},{"type":"required_reviewers","prevent_self_review":true,"reviewers":[{"reviewer":{"type":"User","id":9}}]}],"deployment_branch_policy":{"custom_branch_policies":false}}"#,
     );
     write("branch-policies.json", r#"{"branch_policies":[{"type":"branch","name":"main"}]}"#);
-    let (code, out, err) = run(&["init", "environments"], &[]);
+    // Pinned: Actions sets GITHUB_REPOSITORY, which would name this repository rather than the fixture's.
+    let (code, out, err) = run(&["init", "environments"], &[("GITHUB_REPOSITORY", "example/repo")]);
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(out, "release: branch main, tag v*\ncrates-io: branch main, tag v*\n");
     let put = std::fs::read_to_string(fx.join("body-repos_example_repo_environments_release.json")).expect("read PUT body");
@@ -1644,7 +1645,7 @@ fn init_sets_up_the_environments_and_the_first_publish() {
     write("environment.json", r#"{"deployment_branch_policy":{"custom_branch_policies":true}}"#);
     std::fs::remove_file(fx.join("body-repos_example_repo_environments_release.json")).expect("rm");
     std::fs::write(fx.join("calls.log"), "").expect("clear");
-    let (code, _, err) = run(&["init", "environments"], &[]);
+    let (code, _, err) = run(&["init", "environments"], &[("GITHUB_REPOSITORY", "example/repo")]);
     assert_eq!(code, Some(0), "{err}");
     assert!(!fx.join("body-repos_example_repo_environments_release.json").exists(), "no PUT");
     assert!(!calls().contains("--method PUT"), "{}", calls());
