@@ -368,6 +368,7 @@ release-plan notes --tag v0.4.0 [--rev <sha>] [--install install.md] [--changelo
 - `brew` renders the Homebrew formula from a release's `SHA256SUMS`: the class defaults from the repository name and the homepage to its URL. Pushing it to a tap stays the workflow's.
 - `binstall` checks each shipped target's `[package.metadata.binstall]` `pkg-url` archive is in `dist/` and holds the binary at `bin-dir`, catching a packaging rename that would send `cargo binstall` to a 404. Targets default to the workflow's seven.
 - `notes` writes a release's notes: the changelog section for the version, the commits since the previous tag (`git describe` and `git log`), and the install text in `--install`, if given.
+- `release X.Y.Z [--date D] [--base main] [--package-manifest PATH]...` opens the release pull request: it refuses a dirty tree, an existing tag or branch, branches `release/vX.Y.Z` from the base, sets the version (`set-version`), refreshes the lockfiles (`cargo update --workspace --offline`), cuts the changelog (`changelog cut`, today UTC by default), commits `Release vX.Y.Z`, pushes, and opens the pull request whose body is that section. It prints `pr=<url>`.
 
 ## Exit codes
 

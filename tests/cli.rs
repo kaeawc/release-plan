@@ -1609,6 +1609,82 @@ fn the_release_helpers_answer_from_the_tree() {
     assert!(out.contains("- Add a thing (") && out.ends_with("## Install\n\nrun it\n"), "{out}");
 }
 
+/// `release` opens the release pull request: guard first, then the version, the changelog and the branch, against
+/// a real origin and a fake gh.
+#[cfg(unix)]
+#[test]
+fn release_opens_the_release_pull_request() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("release-pr");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    // The binary commits, and a CI runner has no git identity of its own.
+    git(&root, &["config", "user.name", "t"]);
+    git(&root, &["config", "user.email", "t@example.invalid"]);
+    let write = |path: &str, text: &str| {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        std::fs::write(full, text).expect("write");
+    };
+    write("Cargo.toml", "[package]\nname = \"my-tool\"\nversion = \"0.4.0\"\nedition = \"2024\"\n");
+    write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"my-tool\"\nversion = \"0.4.0\"\n");
+    write("src/main.rs", "fn main() {}\n");
+    write("CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- an unreleased fix\n\n## [0.3.0] - 2026-01-01\n\n- first\n");
+    write("changelog.d/x.added.md", "- a fragment\n");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "initial"]);
+    git(&root, &["checkout", "-q", "-B", "main"]);
+    let bare = root.with_file_name("release-pr-origin.git");
+    let _ = std::fs::remove_dir_all(&bare);
+    std::fs::create_dir_all(&bare).expect("mkdir");
+    git(&bare, &["init", "-q", "--bare"]);
+    git(&root, &["remote", "add", "origin", bare.to_str().expect("UTF-8")]);
+    git(&root, &["push", "-q", "origin", "main"]);
+    let bin = fake_gh(&root);
+    // The real PATH after the fake gh: this test runs real cargo and git.
+    let path = PathBuf::from(format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()));
+    let fx = root.join("fake-gh");
+    std::fs::write(fx.join("prcreate.txt"), "https://github.com/example/repo/pull/77\n").expect("write");
+    let run = |args: &[&str]| release_plan_with_path(&root, args, &path, &[("GITHUB_REPOSITORY", "example/repo")]);
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).expect("read");
+    let remote_branch = |name: &str| {
+        let out =
+            Command::new("git").args(["ls-remote", bare.to_str().expect("UTF-8"), &format!("refs/heads/{name}")]).output().expect("git");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    // A dirty tree is refused before anything else.
+    write("dirty.txt", "x");
+    let (code, out, err) = run(&["release", "0.5.0"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(err.contains("working tree is not clean"), "{err}");
+    std::fs::remove_file(root.join("dirty.txt")).expect("rm");
+
+    // The release: the version and the changelog on release/v0.5.0, pushed, and the pull request opened.
+    let (code, out, err) = run(&["release", "0.5.0", "--date", "2026-12-17"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "pr=https://github.com/example/repo/pull/77\n");
+    assert!(read("Cargo.toml").contains("version = \"0.5.0\""));
+    assert!(read("Cargo.lock").contains("version = \"0.5.0\""), "the lockfile is refreshed");
+    let changelog = read("CHANGELOG.md");
+    assert!(changelog.contains("## [0.5.0] - 2026-12-17"), "{changelog}");
+    assert!(changelog.contains("- an unreleased fix") && changelog.contains("- a fragment"), "{changelog}");
+    assert!(!root.join("changelog.d/x.added.md").exists(), "the fragments are folded in and deleted");
+    assert!(!remote_branch("release/v0.5.0").is_empty(), "the branch is pushed");
+    let created = read("fake-gh/pr-create.txt");
+    assert!(
+        created.contains("Release v0.5.0") && created.contains("--base main") && created.contains("--head release/v0.5.0"),
+        "{created}"
+    );
+    assert!(created.contains("Merge once the Release workflow"), "the body carries the note: {created}");
+
+    // A tag that exists is refused: tags never move.
+    git(&root, &["tag", "v0.6.0"]);
+    let (code, _, err) = run(&["release", "0.6.0"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("tags are immutable"), "{err}");
+}
+
 /// `preflight` names unpublished crates as an error for a release and a warning for a dry run, and a missing
 /// environment always as a warning.
 #[cfg(unix)]
@@ -1749,6 +1825,7 @@ fn the_commands_are_listed() {
         "license",
         "set-version",
         "brew",
+        "release",
         "preflight",
         "binstall",
         "notes",
