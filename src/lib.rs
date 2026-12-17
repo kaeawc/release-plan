@@ -63,6 +63,8 @@ pub mod manifest;
 mod model;
 #[cfg(feature = "cli")]
 pub mod notes;
+#[cfg(feature = "cli")]
+pub mod package;
 pub mod pick;
 #[cfg(feature = "cli")]
 pub mod preflight;

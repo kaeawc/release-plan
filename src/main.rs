@@ -10,7 +10,7 @@ use semver::Version;
 
 use release_plan::{
     Changelog, Event, Policy, advance, apicommit, binstall, brew, bump, decide, fragments, gather, init, license, lock, manifest, notes,
-    pick, preflight, publish, release, scope,
+    package, pick, preflight, publish, release, scope,
 };
 
 #[derive(Parser)]
@@ -289,6 +289,49 @@ enum Cmd {
         #[arg(long)]
         targets: Vec<String>,
     },
+    /// Stage a release archive and make it: `<prefix>-<label>-<target>` with the executable and files, tar.gz or
+    /// zip on Windows. Files go in sorted by name, so the archive's order is the same every time.
+    Package {
+        /// The release's version, or a dev label.
+        #[arg(long)]
+        label: String,
+        /// The target triple.
+        #[arg(long)]
+        target: String,
+        /// The built executable to put in it.
+        #[arg(long, value_name = "PATH")]
+        binary: PathBuf,
+        /// A file to put beside it, by its own name. Repeatable.
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<PathBuf>,
+        /// Where the archive goes.
+        #[arg(long, default_value = "dist")]
+        out: PathBuf,
+        /// The executable's name and the archive's first field.
+        #[arg(long, default_value = "release-plan")]
+        prefix: String,
+    },
+    /// Verify one release archive against SHA256SUMS, unpack it and run its `--version`, as a user would.
+    Smoke {
+        /// The directory holding the archive and SHA256SUMS.
+        #[arg(long, default_value = "dist")]
+        dist: PathBuf,
+        /// The archive's label.
+        #[arg(long)]
+        label: String,
+        /// The version its `--version` must print.
+        #[arg(long, value_name = "VERSION")]
+        version: String,
+        /// The target triple.
+        #[arg(long)]
+        target: String,
+        /// The executable's name and the archive's first field.
+        #[arg(long, default_value = "release-plan")]
+        prefix: String,
+        /// Where it unpacks; removed first.
+        #[arg(long, default_value = "target/smoke")]
+        work: PathBuf,
+    },
     /// Release notes: the changelog section, the commits since the previous tag, and the install text given.
     Notes {
         /// The release tag, `v1.2.3`.
@@ -530,6 +573,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Preflight { level, index } => run_preflight(root, &level, &index),
         Cmd::Binstall { manifest, dist, label, bin, targets } => check_binstall(root, &manifest, &dist, &label, bin.as_deref(), &targets),
         Cmd::Notes { tag, rev, install, changelog } => render_notes(root, &tag, rev.as_deref(), install.as_deref(), changelog.as_deref()),
+        Cmd::Package { label, target, binary, files, out, prefix } => pack(root, &label, &target, &binary, &files, &out, &prefix),
+        Cmd::Smoke { dist, label, version, target, prefix, work } => smoke(root, &dist, &label, &version, &target, &prefix, &work),
         command => release_event(root, command),
     }
 }
@@ -586,6 +631,8 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
         | Cmd::Preflight { .. }
         | Cmd::Binstall { .. }
         | Cmd::Notes { .. }
+        | Cmd::Package { .. }
+        | Cmd::Smoke { .. }
         | Cmd::Init { .. }
         | Cmd::Release { .. } => {
             unreachable!("`run` decides these")
@@ -1475,6 +1522,97 @@ fn write_versions(root: &Path, version: &Version, others: &[PathBuf]) -> anyhow:
         }
     }
     Ok(())
+}
+
+/// Runs `command` to completion, showing what it printed, and fails in its name when it does.
+fn run_tool(command: &mut Command, what: &str) -> anyhow::Result<()> {
+    let out = command.output().with_context(|| format!("start {what}"))?;
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+    eprint!("{}", String::from_utf8_lossy(&out.stderr));
+    ensure!(out.status.success(), "{what} failed with {}", out.status);
+    Ok(())
+}
+
+/// `package`: the staged archive and the archive tool.
+fn pack(root: &Path, label: &str, target: &str, binary: &Path, files: &[PathBuf], out: &Path, prefix: &str) -> anyhow::Result<ExitCode> {
+    let archive = package::Archive { prefix, label, target };
+    let name = archive.name();
+    let out_dir = root.join(out);
+    std::fs::create_dir_all(&out_dir).with_context(|| format!("create {}", out_dir.display()))?;
+    let stage_root = out_dir.join("stage");
+    if stage_root.exists() {
+        std::fs::remove_dir_all(&stage_root).with_context(|| format!("remove {}", stage_root.display()))?;
+    }
+    let stage = stage_root.join(&name);
+    std::fs::create_dir_all(&stage).with_context(|| format!("create {}", stage.display()))?;
+    let executable = package::executable(prefix, target);
+    std::fs::copy(root.join(binary), stage.join(&executable)).with_context(|| format!("copy {} into the archive", binary.display()))?;
+    // Sorted by name, so the archive's order is the same every time; a repeated name is refused, not overwritten.
+    let mut named: Vec<(String, PathBuf)> =
+        files.iter().map(|file| (file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), file.clone())).collect();
+    named.sort();
+    for (n, file) in &named {
+        ensure!(!n.is_empty(), "{} has no file name to go in the archive by", file.display());
+        ensure!(n != &executable, "{} would overwrite the executable in the archive", file.display());
+        std::fs::copy(root.join(file), stage.join(n)).with_context(|| format!("copy {} into the archive", file.display()))?;
+    }
+    // The entries are listed, sorted, rather than the directory handed over whole: a directory's order is the
+    // filesystem's, and the archive's order should be the same on every machine.
+    let mut entries: Vec<String> =
+        std::iter::once(executable.clone()).chain(named.iter().map(|(n, _)| n.clone())).map(|f| format!("{name}/{f}")).collect();
+    entries.sort();
+    let dest = out_dir.join(archive.file());
+    if target.contains("windows") {
+        run_tool(Command::new("7z").args(["a", "-tzip", "-bso0"]).arg(&dest).args(&entries).current_dir(&stage_root), "7z")?;
+    } else {
+        let mut tar = Command::new("tar");
+        tar.arg("-czf").arg(&dest).arg("-C").arg(&stage_root).args(&entries);
+        if cfg!(target_os = "macos") {
+            tar.env("COPYFILE_DISABLE", "1"); // no AppleDouble ._ files from macOS tar
+        }
+        run_tool(&mut tar, "tar")?;
+    }
+    std::fs::remove_dir_all(&stage_root).with_context(|| format!("remove {}", stage_root.display()))?;
+    println!("archive={}", dest.strip_prefix(root).unwrap_or(&dest).display());
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `smoke`: the archive's checksum, its contents, and the executable's `--version`, from where it unpacked.
+fn smoke(root: &Path, dist: &Path, label: &str, version: &str, target: &str, prefix: &str, work: &Path) -> anyhow::Result<ExitCode> {
+    let archive = package::Archive { prefix, label, target };
+    let file = archive.file();
+    let dist_dir = root.join(dist);
+    let want = brew::sha_for(&read(&dist_dir.join("SHA256SUMS"))?, &file)?;
+    let got = sha256_of(&dist_dir.join(&file))?;
+    ensure!(got == want, "{file}: SHA-256 {got}, expected {want}");
+    let work = root.join(work);
+    if work.exists() {
+        std::fs::remove_dir_all(&work).with_context(|| format!("remove {}", work.display()))?;
+    }
+    std::fs::create_dir_all(&work).with_context(|| format!("create {}", work.display()))?;
+    if archive.extension() == "zip" {
+        run_tool(Command::new("7z").args(["x", "-bso0"]).arg(format!("-o{}", work.display())).arg(dist_dir.join(&file)), "7z")?;
+    } else {
+        run_tool(Command::new("tar").arg("-xzf").arg(dist_dir.join(&file)).arg("-C").arg(&work), "tar")?;
+    }
+    let cli = work.join(archive.name()).join(package::executable(prefix, target));
+    let out = Command::new(&cli).arg("--version").output().with_context(|| format!("run {}", cli.display()))?;
+    ensure!(out.status.success(), "{} --version failed with {}", cli.display(), out.status);
+    let got = String::from_utf8_lossy(&out.stdout).trim().replace('\r', "");
+    let want = format!("{prefix} {version}");
+    ensure!(got == want, "{} printed {got:?}, expected {want:?}", cli.display());
+    println!("smoke OK: {file}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A file's SHA-256, by `sha256sum` or macOS's `shasum -a 256`.
+fn sha256_of(path: &Path) -> anyhow::Result<String> {
+    let out = match Command::new("sha256sum").arg(path).output() {
+        Ok(out) => out,
+        Err(_) => Command::new("shasum").args(["-a", "256"]).arg(path).output().context("start shasum")?,
+    };
+    ensure!(out.status.success(), "hashing {} failed with {}", path.display(), out.status);
+    Ok(String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap_or_default().to_owned())
 }
 
 /// `init environments` and `init first-publish`: the one-time release setup.

@@ -1684,6 +1684,60 @@ fn index_root(root: &Path) -> PathBuf {
     root.join("fake-index")
 }
 
+/// `package` makes the archive this binary goes in, and `smoke` verifies, unpacks and runs it, as a user would.
+#[cfg(unix)]
+#[test]
+fn package_makes_an_archive_smoke_verifies_and_runs_it() {
+    let root = tool("package-smoke", "0.4.0", "0.3.0");
+    let bin = env!("CARGO_BIN_EXE_release-plan");
+    let printed = Command::new(bin).arg("--version").output().expect("version");
+    let number = String::from_utf8_lossy(&printed.stdout).split_whitespace().nth(1).expect("a version").to_owned();
+    let target = "x86_64-unknown-linux-gnu";
+    let name = format!("release-plan-{number}-{target}");
+    let file = format!("{name}.tar.gz");
+
+    let (code, out) = release_plan(
+        &root,
+        &[
+            "package",
+            "--label",
+            &number,
+            "--target",
+            target,
+            "--binary",
+            bin,
+            "--file",
+            "README.md",
+            "--file",
+            "Cargo.toml",
+            "--prefix",
+            "release-plan",
+        ],
+    );
+    assert_eq!((code, out.as_str()), (Some(0), format!("archive=dist/{file}\n").as_str()));
+    let listed = Command::new("tar").arg("-tzf").arg(root.join("dist").join(&file)).output().expect("tar");
+    let entries: Vec<String> = String::from_utf8_lossy(&listed.stdout).lines().map(str::to_owned).collect();
+    // One top-level directory, its entries in sorted order whatever the filesystem's is.
+    assert_eq!(entries, [format!("{name}/Cargo.toml"), format!("{name}/README.md"), format!("{name}/release-plan")]);
+
+    // SHA256SUMS as the release writes it, then the smoke check of the archive.
+    let hashed = Command::new("sha256sum").arg(root.join("dist").join(&file)).output();
+    let hashed = match hashed {
+        Ok(out) if out.status.success() => out,
+        _ => Command::new("shasum").args(["-a", "256"]).arg(root.join("dist").join(&file)).output().expect("shasum"),
+    };
+    let sha = String::from_utf8_lossy(&hashed.stdout).split_whitespace().next().expect("a sha").to_owned();
+    std::fs::write(root.join("dist/SHA256SUMS"), format!("{sha}  {file}\n")).expect("write");
+    let smoke_args = ["smoke", "--dist", "dist", "--label", &number, "--version", &number, "--target", target, "--prefix", "release-plan"];
+    assert_eq!(release_plan(&root, &smoke_args), (Some(0), format!("smoke OK: {file}\n")));
+    // A version the archive doesn't print is refused, and so is a checksum that isn't its own.
+    let mut wrong = smoke_args;
+    wrong[5] = "9.9.9";
+    assert_eq!(release_plan(&root, &wrong).0, Some(2));
+    std::fs::write(root.join("dist/SHA256SUMS"), format!("{}  {file}\n", "0".repeat(64))).expect("write");
+    assert_eq!(release_plan(&root, &smoke_args).0, Some(2));
+}
+
 /// `release` opens the release pull request: guard first, then the version, the changelog and the branch, against
 /// a real origin and a fake gh.
 #[cfg(unix)]
@@ -1904,6 +1958,8 @@ fn the_commands_are_listed() {
         "init",
         "preflight",
         "binstall",
+        "package",
+        "smoke",
         "notes",
         "help",
     ];
